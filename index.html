@@ -1,0 +1,152 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark">
+<!-- connect-src 'self': the page is technically unable to send anything to another server. -->
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; connect-src 'self'; img-src 'self' blob: data:; media-src 'self' blob: mediastream:; worker-src 'self' blob:; style-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'">
+<title>FaceRatios: facial proportion analysis, on your device</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<nav class="nav">
+  <div class="wrap nav-in">
+    <a class="logo" href="./"><span class="logo-mark" aria-hidden="true"></span>FACE<span>RATIOS</span></a>
+    <span class="badge-local"><span class="dot-live"></span>100% on-device · no uploads</span>
+  </div>
+</nav>
+
+<!-- ============ LANDING ============ -->
+<section id="landing" class="view">
+  <div class="grid-bg" aria-hidden="true"></div>
+  <div class="wrap hero">
+    <div class="hero-copy">
+      <p class="eyebrow">Facial proportion analysis</p>
+      <h1>Your face,<br><em>measured.</em></h1>
+      <p class="lede">Facial thirds, canthal tilt, eye spacing, FWHR, jaw and cheek definition: 30+ measurements from 478 landmarks, each compared with its ideal range. Then a haircut and grooming plan built from your numbers.</p>
+      <ul class="proof">
+        <li><b>478</b><span>landmarks tracked</span></li>
+        <li><b>30+</b><span>measurements</span></li>
+        <li><b>0</b><span>photos uploaded</span></li>
+      </ul>
+    </div>
+
+    <div class="upload-card">
+      <div id="drop" class="drop" tabindex="0" role="button" aria-label="Add photos or a video">
+        <div class="drop-icon" aria-hidden="true"></div>
+        <strong>Drop photos or a short video</strong>
+        <span>or click to choose files</span>
+        <input id="file" type="file" accept="image/*,video/*" multiple hidden>
+      </div>
+      <div class="or"><span>or</span></div>
+      <button id="camBtn" class="btn btn-ghost wide">Scan with webcam</button>
+      <div id="cam" class="cam" hidden>
+        <div class="cam-frame"><video id="video" playsinline muted></video><div class="cam-guide" aria-hidden="true"></div></div>
+        <div class="row">
+          <button id="snapBtn" class="btn btn-primary">Capture</button>
+          <button id="camStop" class="btn btn-ghost">Cancel</button>
+        </div>
+      </div>
+      <ul class="tips">
+        <li>Face the camera straight on, with a neutral expression</li>
+        <li>Pull hair off your forehead so the hairline shows</li>
+        <li>Stand back and zoom in; close selfies distort the nose</li>
+        <li>3–5 photos give a more reliable average</li>
+      </ul>
+      <p id="status" class="status" role="status">Loading face model…</p>
+    </div>
+  </div>
+</section>
+
+<!-- ============ SCAN ============ -->
+<section id="scan" class="view" hidden>
+  <div class="wrap scan-wrap">
+    <div class="stage"><canvas id="scanCanvas"></canvas><div class="stage-corners" aria-hidden="true"></div></div>
+    <div class="scan-side">
+      <p class="eyebrow">Analysing</p>
+      <h2 id="scanTitle">Mapping your face</h2>
+      <ol id="ticker" class="ticker"></ol>
+      <div class="progress"><div id="progressBar"></div></div>
+      <button id="skipBtn" class="btn btn-ghost small">Skip animation</button>
+    </div>
+  </div>
+</section>
+
+<!-- ============ REPORT ============ -->
+<section id="report" class="view" hidden>
+  <div class="wrap">
+    <div class="report-top">
+      <div class="photo-col">
+        <div class="stage small-stage"><canvas id="reportCanvas"></canvas><div class="stage-corners" aria-hidden="true"></div></div>
+        <div class="photo-tools">
+          <button id="linesBtn" class="btn btn-ghost small on">Lines</button>
+          <button id="hairBtn" class="btn btn-ghost small">Adjust hairline</button>
+          <button id="replayBtn" class="btn btn-ghost small">Replay scan</button>
+          <button id="addBtn" class="btn btn-ghost small">+ Add photos</button>
+        </div>
+        <p id="hairHint" class="hint" hidden>Click the centre of your hairline on the photo.</p>
+        <div id="thumbs" class="thumbs"></div>
+      </div>
+
+      <div class="score-col">
+        <p class="eyebrow">Proportion score</p>
+        <div class="score-row">
+          <div class="ring">
+            <svg viewBox="0 0 120 120" aria-hidden="true"><circle class="ring-bg" cx="60" cy="60" r="52"/><circle id="ringFg" class="ring-fg" cx="60" cy="60" r="52"/></svg>
+            <div class="ring-num"><span id="scoreNum">0</span><small>/100</small></div>
+          </div>
+          <div class="score-meta">
+            <p class="shape-label">Face shape</p>
+            <p id="shapeName" class="shape-name">—</p>
+            <p id="shapeWhy" class="muted"></p>
+          </div>
+        </div>
+        <div id="catBars" class="cat-bars"></div>
+        <p class="fine">Shows how closely your ratios match classical reference ranges. It is a geometry check, not a rating of attractiveness.</p>
+        <div id="keyStats" class="key-stats"></div>
+      </div>
+    </div>
+
+    <section class="block">
+      <div class="block-head"><p class="eyebrow">01</p><h2>Facial thirds</h2></div>
+      <div id="thirds" class="thirds"></div>
+    </section>
+
+    <section class="block">
+      <div class="block-head"><p class="eyebrow">02</p><h2>Every measurement</h2>
+        <div class="legend"><span class="lg ideal">Ideal</span><span class="lg near">Close</span><span class="lg off">Outside range</span></div></div>
+      <div id="metrics"></div>
+    </section>
+
+    <section class="block" id="improve">
+      <div class="block-head"><p class="eyebrow">03</p><h2>How to make the most of it</h2></div>
+      <div class="opt-row">
+        <label>Hair texture
+          <select id="texture"><option value="">Not set</option><option value="straight">Straight</option><option value="wavy">Wavy</option><option value="curly">Curly</option><option value="coily">Coily</option></select>
+        </label>
+        <label>Back of head
+          <select id="headBack"><option value="unknown">Not sure</option><option value="flat">Flat</option><option value="round">Round</option></select>
+        </label>
+        <label class="check"><input id="glasses" type="checkbox"> I wear glasses</label>
+      </div>
+      <div id="haircut" class="haircut"></div>
+      <h3 class="sub">Grooming &amp; styling</h3>
+      <div id="grooming" class="tip-grid"></div>
+    </section>
+
+    <div class="report-foot">
+      <button id="exportBtn" class="btn btn-ghost">Download results (JSON)</button>
+      <button id="clearBtn" class="btn btn-ghost">Start over</button>
+    </div>
+  </div>
+</section>
+
+<footer class="foot wrap">
+  <p>Ratios from phone photos carry roughly ±3–5% error, and canthal tilt about ±2°. Cheek and jaw definition come from shading, so lighting changes them. Ideal ranges are averages from aesthetic literature, not a judgement of anyone.</p>
+  <p>Face landmarks: Google MediaPipe Face Landmarker (Apache 2.0), running locally in WebAssembly. No account, no tracking, no server.</p>
+</footer>
+
+<script type="module" src="app.js"></script>
+</body>
+</html>
