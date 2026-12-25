@@ -1,519 +1,425 @@
-import { FaceLandmarker, FilesetResolver } from './vendor/mediapipe/vision_bundle.mjs';
-import { analyseFace, summarise, rate, scores, METRICS, IDX } from './analysis.js';
+import { load, onProgress, readFile, remeasure } from './engine.js';
+import { summarise, rate, scores, METRICS, IDX } from './analysis.js';
 import { haircut, improvements } from './haircut.js';
+import { createCamera, guideRect } from './camera.js';
+import { heroMesh, fit, focus, view, mixView, photo, layer, hairHandle, easeInOut, clamp } from './draw.js';
 
 const $ = (id) => document.getElementById(id);
-const MAX_DIM = 1600;
-const items = [];            // { id, name, canvas, imgData, landmarks, manualHair, rec }
-let landmarker, nextId = 1, heroId = null, showLines = true, picking = false, report = null;
-const reduceMotion = matchMedia('(prefers-reduced-motion: reduce)').matches;
-
-const status = (msg, err = false) => { $('status').textContent = msg; $('status').classList.toggle('err', err); };
-const show = (view) => ['landing', 'scan', 'report'].forEach((v) => $(v).hidden = v !== view);
-
-// ================= model =================
-async function loadModel() {
-  const base = new URL('./vendor/mediapipe/', import.meta.url).href;
-  const fileset = await FilesetResolver.forVisionTasks(base + 'wasm');
-  const make = (delegate) => FaceLandmarker.createFromOptions(fileset, {
-    baseOptions: { modelAssetPath: base + 'face_landmarker.task', delegate }, runningMode: 'IMAGE', numFaces: 1,
-  });
-  try { landmarker = await make('GPU'); } catch { landmarker = await make('CPU'); }
-  status('Ready. Your photos stay on this device.');
-}
-
-// ================= input =================
-function toCanvas(src, w, h) {
-  const s = Math.min(1, MAX_DIM / Math.max(w, h));
-  const c = document.createElement('canvas');
-  c.width = Math.round(w * s); c.height = Math.round(h * s);
-  c.getContext('2d', { willReadFrequently: true }).drawImage(src, 0, 0, c.width, c.height);
-  return c;
-}
-function addCanvas(canvas, name) {
-  const res = landmarker.detect(canvas);
-  if (!res.faceLandmarks?.length) return false;
-  const imgData = canvas.getContext('2d', { willReadFrequently: true }).getImageData(0, 0, canvas.width, canvas.height);
-  const it = { id: nextId++, name, canvas, imgData, landmarks: res.faceLandmarks[0], manualHair: null };
-  it.rec = analyseFace(it.landmarks, canvas.width, canvas.height, imgData, null);
-  items.push(it);
-  return true;
-}
-async function addImageFile(file) {
-  const bmp = await createImageBitmap(file, { imageOrientation: 'from-image' });
-  const ok = addCanvas(toCanvas(bmp, bmp.width, bmp.height), file.name);
-  bmp.close();
-  return ok;
-}
-async function addVideoFile(file, frames = 8) {
-  const v = document.createElement('video');
-  v.muted = true; v.playsInline = true; v.src = URL.createObjectURL(file);
-  await new Promise((res, rej) => { v.onloadeddata = res; v.onerror = () => rej(new Error('unreadable video')); });
-  let n = 0;
-  for (let i = 0; i < frames; i++) {
-    v.currentTime = (v.duration || 1) * (i + 0.5) / frames;
-    await new Promise((r) => { v.onseeked = r; });
-    if (addCanvas(toCanvas(v, v.videoWidth, v.videoHeight), `${file.name} #${i + 1}`)) n++;
-  }
-  URL.revokeObjectURL(v.src);
-  return n > 0;
-}
-
-async function handleFiles(files) {
-  if (!landmarker) return status('Still loading the face model…');
-  const before = items.length, list = [...files];
-  for (let i = 0; i < list.length; i++) {
-    status(`Reading ${i + 1}/${list.length}…`);
-    try {
-      const f = list[i];
-      const ok = f.type.startsWith('video/') ? await addVideoFile(f) : f.type.startsWith('image/') ? await addImageFile(f) : false;
-      if (!ok) status(`No face found in ${f.name}.`, true);
-    } catch (e) { status(`Couldn't read ${list[i].name}: ${e.message}`, true); }
-  }
-  if (items.length > before) startScan();
-}
-
-// webcam
-let stream = null;
-$('camBtn').onclick = async () => {
-  try {
-    stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'user', width: { ideal: 1280 }, height: { ideal: 960 } } });
-    $('video').srcObject = stream; await $('video').play();
-    $('cam').hidden = false; $('camBtn').hidden = true;
-  } catch (e) { status('Camera unavailable: ' + e.message, true); }
-};
-function stopCam() { stream?.getTracks().forEach((t) => t.stop()); stream = null; $('cam').hidden = true; $('camBtn').hidden = false; }
-$('camStop').onclick = stopCam;
-$('snapBtn').onclick = async () => {
-  const v = $('video'); $('snapBtn').disabled = true;
-  const before = items.length;
-  for (let i = 0; i < 5; i++) {
-    $('snapBtn').textContent = `Hold still… ${5 - i}`;
-    await new Promise((r) => setTimeout(r, 450));
-    addCanvas(toCanvas(v, v.videoWidth, v.videoHeight), `Webcam ${i + 1}`);   // raw (un-mirrored) pixels
-  }
-  $('snapBtn').disabled = false; $('snapBtn').textContent = 'Capture'; stopCam();
-  if (items.length > before) startScan(); else status('No face found. Try more light and face the camera.', true);
-};
-
-const drop = $('drop');
-drop.onclick = () => $('file').click();
-drop.onkeydown = (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); $('file').click(); } };
-$('file').onchange = (e) => { handleFiles(e.target.files); e.target.value = ''; };
-drop.ondragover = (e) => { e.preventDefault(); drop.classList.add('over'); };
-drop.ondragleave = () => drop.classList.remove('over');
-drop.ondrop = (e) => { e.preventDefault(); drop.classList.remove('over'); handleFiles(e.dataTransfer.files); };
-document.addEventListener('dragover', (e) => e.preventDefault());
-document.addEventListener('drop', (e) => { e.preventDefault(); if (e.dataTransfer.files.length) handleFiles(e.dataTransfer.files); });
-
-// ================= geometry for drawing =================
-const hero = () => items.find((i) => i.id === heroId);
-function pickHero() {
-  const ok = items.filter((i) => i.rec.status === 'ok');
-  const best = (ok.length ? ok : items).reduce((a, b) => ((b.rec.weight || 0) > (a.rec.weight || 0) ? b : a));
-  heroId = best.id;
-}
-function cropFor(it) {
-  const P = it.rec.P, xs = P.map((p) => p[0]), ys = P.map((p) => p[1]);
-  const x0 = Math.min(...xs), x1 = Math.max(...xs), y0 = Math.min(...ys), y1 = Math.max(...ys);
-  const fw = x1 - x0, fh = y1 - y0, cx = (x0 + x1) / 2;
-  let h = fh * 1.75, w = Math.max(fw * 1.7, h * 0.8);
-  let top = y0 - fh * 0.5, left = cx - w / 2;
-  left = Math.max(0, Math.min(left, it.canvas.width - w)); top = Math.max(0, Math.min(top, it.canvas.height - h));
-  w = Math.min(w, it.canvas.width); h = Math.min(h, it.canvas.height);
-  return { x: left, y: top, w, h };
-}
-const OVAL = [10, 338, 297, 332, 284, 251, 389, 356, 454, 323, 361, 288, 397, 365, 379, 378, 400, 377, 152, 148, 176, 149, 150, 136, 172, 58, 132, 93, 234, 127, 162, 21, 54, 103, 67, 109, 10];
-const BROWS = [70, 63, 105, 66, 107, 336, 296, 334, 293, 300, 46, 53, 52, 65, 55, 285, 295, 282, 283, 276];
-
-function setupCanvas(cv, it) {
-  const crop = cropFor(it);
-  const cssW = cv.parentElement.clientWidth || 440;
-  const k = cssW / crop.w, cssH = crop.h * k, dpr = devicePixelRatio || 1;
-  cv.width = Math.round(cssW * dpr); cv.height = Math.round(cssH * dpr);
-  cv.style.height = cssH + 'px';
-  const g = cv.getContext('2d'); g.setTransform(dpr, 0, 0, dpr, 0, 0);
-  const T = (p) => [(p[0] - crop.x) * k, (p[1] - crop.y) * k];
-  return { g, crop, k, W: cssW, H: cssH, T, P: it.rec.P.map(T) };
-}
-
-// draw overlay at animation time t (seconds). t = Infinity -> final static state
-function drawFrame(cv, it, ctx, t, lines = true) {
-  const { g, crop, W, H, P, T } = ctx;
-  g.clearRect(0, 0, W, H);
-  g.drawImage(it.canvas, crop.x, crop.y, crop.w, crop.h, 0, 0, W, H);
-  const dim = t < 5 ? 0.35 : 0.25;
-  g.fillStyle = `rgba(0,0,0,${lines ? dim : 0})`; g.fillRect(0, 0, W, H);
-  if (!lines) return;
-  const ease = (x) => 1 - Math.pow(1 - Math.min(1, Math.max(0, x)), 3);
-  const prog = (start, dur) => ease((t - start) / dur);
-  const AC = '92,225,255';
-
-  // 1. scan line + landmark points revealed as it passes
-  const scanP = Math.min(1, t / 1.4), scanY = scanP * H;
-  g.fillStyle = `rgba(${AC},0.75)`;
-  for (const p of P) if (p[1] < scanY) g.fillRect(p[0] - 0.7, p[1] - 0.7, 1.4, 1.4);
-  if (t < 1.6) {
-    const grd = g.createLinearGradient(0, scanY - 60, 0, scanY);
-    grd.addColorStop(0, `rgba(${AC},0)`); grd.addColorStop(1, `rgba(${AC},0.28)`);
-    g.fillStyle = grd; g.fillRect(0, scanY - 60, W, 60);
-    g.fillStyle = `rgba(${AC},0.95)`; g.fillRect(0, scanY - 1, W, 2);
-  }
-  if (it.rec.status !== 'ok') return;
-
-  const seg = (a, b, p, color, w = 1.5, dash) => {
-    if (p <= 0) return;
-    g.strokeStyle = color; g.lineWidth = w; g.setLineDash(dash || []);
-    g.beginPath(); g.moveTo(a[0], a[1]); g.lineTo(a[0] + (b[0] - a[0]) * p, a[1] + (b[1] - a[1]) * p); g.stroke(); g.setLineDash([]);
-  };
-  const tick = (a, b, p, color) => { // width line with end caps
-    seg(a, b, p, color, 1.6);
-    if (p < 1) return;
-    const dx = b[0] - a[0], dy = b[1] - a[1], L = Math.hypot(dx, dy), nx = -dy / L * 5, ny = dx / L * 5;
-    for (const q of [a, b]) seg([q[0] - nx, q[1] - ny], [q[0] + nx, q[1] + ny], 1, color, 1.6);
-  };
-  const label = (x, y, text, p, color = '#eef1f4', align = 'left') => {
-    if (p < 0.6) return;
-    g.globalAlpha = Math.min(1, (p - 0.6) / 0.4);
-    g.font = '600 11px ui-monospace, Consolas, monospace';
-    const w = g.measureText(text).width + 10;
-    const bx = align === 'right' ? x - w : align === 'center' ? x - w / 2 : x;
-    g.fillStyle = 'rgba(6,7,8,0.82)'; g.beginPath(); g.roundRect(bx, y - 9, w, 18, 4); g.fill();
-    g.fillStyle = color; g.textBaseline = 'middle'; g.fillText(text, bx + 5, y + 0.5);
-    g.globalAlpha = 1;
-  };
-
-  // 2. face contour
-  const op = prog(1.2, 0.8);
-  if (op > 0) {
-    const n = Math.floor((OVAL.length - 1) * op);
-    g.strokeStyle = `rgba(${AC},0.8)`; g.lineWidth = 1.4; g.beginPath();
-    g.moveTo(...P[OVAL[0]]); for (let i = 1; i <= n; i++) g.lineTo(...P[OVAL[i]]); g.stroke();
-  }
-
-  // 3. thirds (lines perpendicular to the face axis)
-  const m = it.rec.metrics;
-  const top = P[IDX.FOREHEAD_TOP], chin = P[IDX.MENTON];
-  const ax = [chin[0] - top[0], chin[1] - top[1]], AL = Math.hypot(...ax), u = [ax[0] / AL, ax[1] / AL], perp = [-u[1], u[0]];
-  const cheekW = Math.hypot(P[IDX.CHEEK_L][0] - P[IDX.CHEEK_R][0], P[IDX.CHEEK_L][1] - P[IDX.CHEEK_R][1]);
-  const mid = [(P[IDX.CHEEK_R][0] + P[IDX.CHEEK_L][0]) / 2, (P[IDX.CHEEK_R][1] + P[IDX.CHEEK_L][1]) / 2];
-  const onAxis = (p) => { const s = (p[0] - mid[0]) * u[0] + (p[1] - mid[1]) * u[1]; return [mid[0] + u[0] * s, mid[1] + u[1] * s]; };
-  const half = cheekW * 0.72;
-  const brow = BROWS.reduce((a, i) => [a[0] + P[i][0] / BROWS.length, a[1] + P[i][1] / BROWS.length], [0, 0]);
-  const levels = [it.rec.hairline ? T(it.rec.hairline) : null, brow, P[IDX.SUBNASALE], chin].map((q) => q && onAxis(q));
-  const YEL = '#ffd166';
-  levels.forEach((c, i) => {
-    if (!c) return;
-    const p = prog(2.0 + i * 0.22, 0.4);
-    const a = [c[0] - perp[0] * half, c[1] - perp[1] * half], b = [c[0] + perp[0] * half, c[1] + perp[1] * half];
-    const mm = [(a[0] + b[0]) / 2, (a[1] + b[1]) / 2];
-    seg(mm, a, p, YEL, 1.4, [5, 4]); seg(mm, b, p, YEL, 1.4, [5, 4]);
-  });
-  const thirdVals = [m.upper_third_pct, m.middle_third_pct, m.lower_third_pct];
-  const thirdNames = ['UPPER', 'MID', 'LOWER'];
-  for (let i = 0; i < 3; i++) {
-    const a = levels[i], b = levels[i + 1];
-    if (!a || !b || thirdVals[i] === undefined) continue;
-    const c = [(a[0] + b[0]) / 2 + perp[0] * half, (a[1] + b[1]) / 2 + perp[1] * half];
-    label(Math.max(4, c[0]), c[1], `${thirdNames[i]} ${thirdVals[i].toFixed(1)}%`, prog(2.9, 0.4), YEL, 'left');
-  }
-
-  // 4. eyes: canthal lines + horizontal reference
-  const pe = prog(3.1, 0.5);
-  for (const [inn, out] of [[IDX.R_IN, IDX.R_OUT], [IDX.L_IN, IDX.L_OUT]]) {
-    const A = P[inn], B = P[out];
-    const ext = [A[0] + (B[0] - A[0]) * 1.35, A[1] + (B[1] - A[1]) * 1.35];
-    seg(A, ext, pe, '#7ef0c9', 2);
-    const hz = [A[0] + perp[0] * Math.sign((B[0] - A[0]) * perp[0] + (B[1] - A[1]) * perp[1]) * Math.hypot(B[0] - A[0], B[1] - A[1]) * 1.35,
-      A[1] + perp[1] * Math.sign((B[0] - A[0]) * perp[0] + (B[1] - A[1]) * perp[1]) * Math.hypot(B[0] - A[0], B[1] - A[1]) * 1.35];
-    seg(A, hz, pe, 'rgba(255,255,255,0.45)', 1, [3, 3]);
-  }
-  const eyeTop = Math.min(P[IDX.R_OUT][1], P[IDX.L_OUT][1]);
-  label((P[IDX.R_IN][0] + P[IDX.L_IN][0]) / 2, eyeTop - cheekW * 0.16, `TILT ${m.canthal_tilt_deg >= 0 ? '+' : ''}${m.canthal_tilt_deg.toFixed(1)}°`, pe, '#7ef0c9', 'center');
-
-  // 5. widths
-  const RED = 'rgba(255,128,110,0.95)';
-  tick(P[IDX.CHEEK_R], P[IDX.CHEEK_L], prog(3.6, 0.4), RED);
-  tick(P[IDX.JAW_R], P[IDX.JAW_L], prog(3.85, 0.4), RED);
-  tick(P[IDX.NOSE_R], P[IDX.NOSE_L], prog(4.05, 0.3), `rgba(${AC},0.95)`);
-  tick(P[IDX.MOUTH_R], P[IDX.MOUTH_L], prog(4.2, 0.3), `rgba(${AC},0.95)`);
-  if (m.cheek_width_mm) label(P[IDX.CHEEK_L][0] + 6, P[IDX.CHEEK_L][1], `${m.cheek_width_mm.toFixed(0)} mm`, prog(3.6, 0.4), RED);
-  if (m.jaw_width_mm) label(P[IDX.JAW_L][0] + 6, P[IDX.JAW_L][1], `JAW ${m.jaw_width_mm.toFixed(0)} mm`, prog(3.85, 0.4), RED);
-  // 6. midline
-  seg(onAxis(top), onAxis(chin), prog(4.5, 0.5), 'rgba(255,255,255,0.35)', 1, [2, 4]);
-  if (it.rec.hairline) {
-    const h = T(it.rec.hairline), ph = prog(2.0, 0.4);
-    if (ph > 0) { g.strokeStyle = '#ff6ad5'; g.lineWidth = 2; g.beginPath(); g.arc(h[0], h[1], 5 * ph, 0, 7); g.stroke(); }
-  }
-}
-
-// ================= scan sequence =================
-const STEPS = [
-  [0, 'Detecting face'], [0.35, 'Mapping 478 landmarks', () => '478 pts'], [1.2, 'Tracing face contour'],
-  [2.0, 'Measuring facial thirds', (m) => m.upper_third_pct !== undefined ? `${m.upper_third_pct.toFixed(0)}/${m.middle_third_pct.toFixed(0)}/${m.lower_third_pct.toFixed(0)}` : ''],
-  [3.1, 'Reading canthal tilt', (m) => `${m.canthal_tilt_deg >= 0 ? '+' : ''}${m.canthal_tilt_deg.toFixed(1)}°`],
-  [3.6, 'Measuring widths & ratios', (m) => `FWHR ${m.fwhr.toFixed(2)}`],
-  [4.5, 'Checking symmetry', (m) => `${m.asymmetry_pct.toFixed(1)}%`],
-  [5.0, 'Building your report'],
-];
-const DURATION = 5.6;
-let anim = null;
-
-function startScan() {
-  pickHero();
-  const it = hero();
-  show('scan'); scrollTo(0, 0);
-  const cv = $('scanCanvas');
-  const ctx = setupCanvas(cv, it);
-  const tk = $('ticker'); tk.replaceChildren();
-  const lis = STEPS.map(([, txt]) => { const li = document.createElement('li'); li.textContent = txt; tk.append(li); return li; });
-  $('scanTitle').textContent = `Analysing ${items.filter((i) => i.rec.status === 'ok').length || 1} image${items.length > 1 ? 's' : ''}`;
-  const m = it.rec.metrics || {};
-  const t0 = performance.now();
-  cancelAnimationFrame(anim);
-  const frame = (now) => {
-    const t = reduceMotion ? DURATION : (now - t0) / 1000;
-    drawFrame(cv, it, ctx, t);
-    STEPS.forEach(([st, , fn], i) => {
-      const next = STEPS[i + 1]?.[0] ?? DURATION;
-      const li = lis[i];
-      li.className = t >= next ? 'done' : t >= st ? 'active' : '';
-      if (t >= next && fn && it.rec.status === 'ok' && !li.querySelector('.val')) {
-        const v = document.createElement('span'); v.className = 'val'; v.textContent = fn(m); li.append(v);
-      }
-    });
-    $('progressBar').style.width = Math.min(100, t / DURATION * 100) + '%';
-    if (t < DURATION) anim = requestAnimationFrame(frame); else finish();
-  };
-  $('skipBtn').onclick = () => { cancelAnimationFrame(anim); finish(); };
-  anim = requestAnimationFrame(frame);
-}
-function finish() { show('report'); scrollTo(0, 0); renderReport(true); }
-
-// ================= report =================
-const fmt = (k, v) => {
-  const d = METRICS[k];
-  if (!d) return v.toFixed(2);
-  if (d.unit === '%' || d.unit === '°') return (k === 'canthal_tilt_deg' && v > 0 ? '+' : '') + v.toFixed(1) + d.unit;
-  if (d.unit === ' mm') return v.toFixed(0) + ' mm';
-  return v.toFixed(2);
-};
-const tierColor = (s) => s >= 80 ? 'var(--ideal)' : s >= 55 ? 'var(--near)' : 'var(--off)';
-
-function countUp(el, to, f, dur = 1300) {
-  if (reduceMotion) { el.textContent = f(to); return; }
-  const t0 = performance.now();
-  const step = (now) => {
-    const p = Math.min(1, (now - t0) / dur), e = 1 - Math.pow(1 - p, 3);
-    el.textContent = f(to * e);
-    if (p < 1) requestAnimationFrame(step);
-  };
-  requestAnimationFrame(step);
-}
-const io = new IntersectionObserver((es) => es.forEach((e) => {
-  if (!e.isIntersecting) return;
-  e.target.classList.add('in'); e.target._reveal?.(); io.unobserve(e.target);
-}), { threshold: 0.15 });
+const reduced = matchMedia('(prefers-reduced-motion: reduce)').matches;
+const state = { screen: null, items: [], heroId: null, append: false, layer: 'thirds', group: 'All', tab: 'summary', R: null,
+  opts: { texture: '', headBack: 'unknown', glasses: false } };
+const CHEV = 'M9 5l7 7-7 7', CHEV_DOWN = 'M5 9l7 7 7-7';
 
 function el(tag, cls, text) { const e = document.createElement(tag); if (cls) e.className = cls; if (text !== undefined) e.textContent = text; return e; }
+function icon(d) { const s = document.createElementNS('http://www.w3.org/2000/svg', 'svg'); s.setAttribute('viewBox', '0 0 24 24'); s.setAttribute('aria-hidden', 'true'); const p = document.createElementNS(s.namespaceURI, 'path'); p.setAttribute('d', d); s.append(p); return s; }
+function button(cls, text, fn) { const b = el('button', cls, text); b.type = 'button'; b.onclick = fn; return b; }
+let toastT; function toast(msg) { $('toast').textContent = msg; $('toast').classList.add('on'); clearTimeout(toastT); toastT = setTimeout(() => $('toast').classList.remove('on'), 3600); }
 
-function drawReportPhoto() {
-  const it = hero(); if (!it) return;
-  const cv = $('reportCanvas');
-  drawFrame(cv, it, setupCanvas(cv, it), Infinity, showLines);
-  cv.classList.toggle('picking', picking);
-}
-
-function renderThumbs() {
-  const box = $('thumbs'); box.replaceChildren();
-  for (const it of items) {
-    const b = el('button', 'thumb' + (it.id === heroId ? ' sel' : '') + (it.rec.status !== 'ok' ? ' skip' : ''));
-    b.title = it.rec.status === 'ok' ? it.name : `${it.name}: ${it.rec.status}`;
-    const c = document.createElement('canvas'); const cr = cropFor(it);
-    c.width = 116; c.height = 116; const s = Math.max(cr.w, cr.h);
-    c.getContext('2d').drawImage(it.canvas, cr.x + cr.w / 2 - s / 2, cr.y + cr.h / 2 - s / 2, s, s, 0, 0, 116, 116);
-    const x = el('span', 'x', '×'); x.title = 'Remove';
-    x.onclick = (e) => {
-      e.stopPropagation(); items.splice(items.indexOf(it), 1);
-      if (!items.length) return reset();
-      if (it.id === heroId) pickHero();
-      renderReport(false);
-    };
-    b.onclick = () => { heroId = it.id; picking = false; renderReport(false); };
-    b.append(c, x); box.append(b);
-  }
-}
-
-function renderReport(animate) {
-  const ok = items.filter((i) => i.rec.status === 'ok');
-  drawReportPhoto(); renderThumbs();
-  $('hairHint').hidden = !picking; $('hairBtn').classList.toggle('on', picking);
-  if (!ok.length) {
-    $('shapeName').textContent = 'No usable photo';
-    $('shapeWhy').textContent = 'Every photo was turned too far. Add a straight-on photo.';
-    ['catBars', 'keyStats', 'thirds', 'metrics', 'haircut', 'grooming'].forEach((id) => $(id).replaceChildren());
-    $('scoreNum').textContent = '–'; return;
-  }
-  const S = summarise(items.map((i) => i.rec));
-  const v = Object.fromEntries(Object.entries(S).map(([k, o]) => [k, o.value]));
-  const sc = scores(v);
-  const opts = { texture: $('texture').value, headBack: $('headBack').value, glasses: $('glasses').checked };
-  const hc = haircut(v, opts);
-  const tips = improvements(v, opts, hc.shape.name);
-  report = { summary: S, score: sc, faceShape: hc.shape.name, haircut: hc, grooming: tips, options: opts };
-
-  // score ring
-  const ring = $('ringFg'), C = 326.7;
-  ring.style.stroke = tierColor(sc.overall);
-  if (animate) { ring.style.strokeDashoffset = C; requestAnimationFrame(() => requestAnimationFrame(() => ring.style.strokeDashoffset = C * (1 - sc.overall / 100))); countUp($('scoreNum'), sc.overall, (x) => Math.round(x)); }
-  else { ring.style.strokeDashoffset = C * (1 - sc.overall / 100); $('scoreNum').textContent = Math.round(sc.overall); }
-  $('shapeName').textContent = hc.shape.name;
-  $('shapeWhy').textContent = hc.shape.why;
-
-  // category bars
-  $('catBars').replaceChildren(...Object.entries(sc.cats).map(([c, s]) => {
-    const row = el('div', 'cat'); const tr = el('div', 'track'); const f = el('div', 'fill');
-    f.style.background = tierColor(s); tr.append(f);
-    const num = el('span', 'num', animate ? '0' : Math.round(s));
-    row.append(el('span', '', c), tr, num);
-    requestAnimationFrame(() => requestAnimationFrame(() => f.style.width = s + '%'));
-    if (animate) countUp(num, s, (x) => Math.round(x));
-    return row;
-  }));
-
-  // key stats
-  const ks = [
-    ['Canthal tilt', 'canthal_tilt_deg', v.canthal_tilt_deg >= 0 ? 'Positive' : 'Negative'],
-    ['Eye spacing', 'intercanthal_to_eye', rate('intercanthal_to_eye', v.intercanthal_to_eye)?.text],
-    ['FWHR', 'fwhr', rate('fwhr', v.fwhr)?.text],
-    ['Pupil distance', 'ipd_mm', 'estimated'],
-  ].filter(([, k]) => v[k] !== undefined);
-  $('keyStats').replaceChildren(...ks.map(([k, key, sub]) => {
-    const d = el('div', 'ks'); const vv = el('div', 'v');
-    const r = rate(key, v[key]);
-    const s = el('div', 's', sub || ''); s.style.color = r ? `var(--${r.tier})` : 'var(--mu)';
-    d.append(el('div', 'k', k), vv, s);
-    if (animate) countUp(vv, v[key], (x) => fmt(key, x)); else vv.textContent = fmt(key, v[key]);
-    return d;
-  }));
-
-  renderThirds(v);
-  renderMetrics(S);
-  renderImprove(hc, tips);
-}
-
-function renderThirds(v) {
-  const box = $('thirds'); box.replaceChildren();
-  if (v.upper_third_pct === undefined) {
-    const t = el('div', 't-text');
-    t.append(el('h3', '', 'Hairline not found'), el('p', '', 'Click "Adjust hairline" and tap the centre of your hairline on the photo to measure the upper third.'));
-    if (v.mid_to_lower !== undefined) t.append(el('p', '', `Middle ÷ lower third: ${v.mid_to_lower.toFixed(2)} (ideal ≈ 1.00).`));
-    box.append(t); return;
-  }
-  const vals = [v.upper_third_pct, v.middle_third_pct, v.lower_third_pct];
-  const stack = el('div', 't-stack');
-  ['Upper', 'Middle', 'Lower'].forEach((n, i) => {
-    const s = el('div', 't-seg s' + i); s.append(el('span', '', n), el('b', '', vals[i].toFixed(1) + '%'));
-    stack.append(s);
-    requestAnimationFrame(() => requestAnimationFrame(() => s.style.height = vals[i] + '%'));
+// ================= navigation =================
+const DEPTH = { welcome: 0, prep: 1, camera: 2, busy: 2, problem: 2, scan: 3, results: 4 };
+const mesh = heroMesh($('heroCanvas'), reduced);
+function go(name, how = 'push') {
+  const prev = state.screen; if (prev === name) return;
+  document.querySelectorAll('.screen').forEach((s) => {
+    const on = s.dataset.screen === name; s.hidden = !on; s.classList.remove('enter', 'enter-back');
+    if (on && prev) s.classList.add(DEPTH[name] >= DEPTH[prev] ? 'enter' : 'enter-back');
   });
-  [33.33, 66.67].forEach((p) => { const l = el('div', 't-ideal'); l.style.top = p + '%'; stack.append(l); });
-  const t = el('div', 't-text');
-  const big = vals.indexOf(Math.max(...vals)), small = vals.indexOf(Math.min(...vals));
-  const names = ['upper (forehead)', 'middle (midface)', 'lower (jaw & chin)'];
-  const spread = Math.max(...vals) - Math.min(...vals);
-  t.append(el('h3', '', spread < 4 ? 'Well-balanced thirds' : `Your ${names[big].split(' ')[0]} third leads`),
-    el('p', '', spread < 4 ? 'All three sections are within a few percent of the classical 33 / 33 / 33 split.'
-      : `Your ${names[big]} third is the longest and your ${names[small]} third the shortest. The classical ideal is three equal thirds.`));
-  const rows = el('div', 't-rows');
-  vals.forEach((x, i) => { const r = el('div', 't-row'); r.append(el('span', '', names[i]), el('span', '', `${x.toFixed(1)}%  ·  ideal 33%`)); rows.append(r); });
-  if (v.philtrum_to_chin !== undefined) { const r = el('div', 't-row'); r.append(el('span', '', 'Nose→mouth : mouth→chin'), el('span', '', `1 : ${(1 / v.philtrum_to_chin).toFixed(2)}  ·  ideal 1 : 2`)); rows.append(r); }
-  t.append(rows);
-  box.append(stack, t);
+  state.screen = name;
+  if (prev === 'camera') camera.stop();
+  if (prev === 'scan') cancelAnimationFrame(scan.raf);
+  name === 'welcome' ? mesh.start() : mesh.stop();
+  if (how === 'push') history.pushState({ screen: name }, '');
+  if (how === 'replace') history.replaceState({ screen: name }, '');
 }
+addEventListener('popstate', (e) => {
+  if (sheet.open) { closeSheet(); history.pushState({ screen: state.screen }, ''); return; }
+  let to = e.state?.screen || 'welcome';
+  if (to === 'results' && !state.R) to = 'prep';
+  if (['camera', 'scan', 'busy', 'problem'].includes(to)) to = 'prep';
+  go(to, 'none');
+});
+document.querySelectorAll('[data-back]').forEach((b) => b.onclick = () => history.back());
 
-function renderMetrics(S) {
-  const groups = {};
-  for (const [k, d] of Object.entries(METRICS)) if (k in S && k !== 'canthal_tilt_right_deg') (groups[d.group] ||= []).push(k);
-  const out = [];
-  for (const [gname, keys] of Object.entries(groups)) {
-    const h = el('div', 'group-title', gname.replace(' (lighting-dependent)', '').replace(' (estimated)', ''));
-    if (/lighting|estimated/.test(gname)) h.append(el('span', 'est', 'estimate'));
-    out.push(h);
-    const grid = el('div', 'mgrid');
-    for (const k of keys) grid.append(metricCard(k, S[k], S));
-    out.push(grid);
+// ================= start + input =================
+$('startBtn').onclick = () => { load().catch(() => {}); $('prepNote').textContent = ''; go('prep'); };
+$('howBtn').onclick = () => openSheet('How Facet works', (b) => {
+  const add = (h, p) => b.append(el('h3', '', h), el('p', '', p));
+  add('It stays on your device', 'Your photo is measured by this page, on your phone. It is never uploaded, and the page is blocked from contacting any other server. Close the tab and the photos are gone.');
+  add('It measures, it doesn’t judge', 'A face-tracking model places 478 points. Everything after that is distances and angles compared with classical proportion ranges. The match score says how close you are to those averages. It is not a score of how good you look.');
+  add('How accurate it is', 'Expect about 3 to 5% error on ratios and 2° on eye angle. Lens distance, expression and hair all shift the numbers, which is why the scan averages several frames. Cheek and jaw definition depend on lighting.');
+  add('Credits', 'Face landmarks by Google MediaPipe, Apache 2.0.');
+});
+
+const setRing = (r) => { $('ringE').style.strokeDasharray = `${r * 100} 100`; $('ringE').style.opacity = r ? 1 : 0; };
+const camera = createCamera({
+  video: $('video'),
+  onHint(text, st) { const h = $('camHint'); if (h.textContent !== text) h.textContent = text; $('guide').parentElement.dataset.state = st; },
+  onProgress: setRing,
+  onDone(items) { navigator.vibrate?.(30); begin(items); },
+});
+function layoutGuide() {
+  const s = $('guide'), g = guideRect(s.clientWidth, s.clientHeight);
+  for (const id of ['holeE', 'guideE', 'ringE']) { const e = $(id); e.setAttribute('cx', g.cx); e.setAttribute('cy', g.cy); e.setAttribute('rx', g.rx); e.setAttribute('ry', g.ry); }
+}
+async function openCamera(replace) {
+  state.append = false; $('camHint').textContent = 'Starting camera';
+  go('camera', replace ? 'replace' : 'push'); layoutGuide(); load().catch(engineFailed);
+  try { await camera.start(); }
+  catch (e) {
+    if (state.screen !== 'camera') return;
+    $('prepNote').textContent = e.name === 'NotAllowedError' ? 'Camera access is off for this site. Allow it in your browser settings, or choose photos instead.'
+      : 'No camera is available in this browser. Choose photos instead.';
+    history.back();
   }
-  $('metrics').replaceChildren(...out);
-  document.querySelectorAll('.mc').forEach((c) => io.observe(c));
 }
+function engineFailed() { if (state.screen === 'camera' || state.screen === 'busy') problem('The face model didn’t load', 'Check your connection and try again. It only has to download once.'); }
+$('camBtn').onclick = () => openCamera();
+$('flipBtn').onclick = () => camera.flip().catch(() => { toast('This device has only one camera'); camera.start('user').catch(() => {}); });
+$('shutter').onclick = () => camera.shoot();
+const pickFiles = (append) => { state.append = append; $('file').click(); };
+$('fileBtn').onclick = () => pickFiles(false);
+$('probFiles').onclick = () => pickFiles(false);
+$('probRetry').onclick = () => openCamera(true);
+$('file').onchange = (e) => { const f = [...e.target.files]; e.target.value = ''; if (f.length) handleFiles(f); };
+document.addEventListener('dragover', (e) => e.preventDefault());
+document.addEventListener('drop', (e) => { e.preventDefault(); const f = [...e.dataTransfer.files]; if (f.length) { state.append = false; handleFiles(f); } });
 
-function metricCard(k, o, S) {
-  const d = METRICS[k], r = rate(k, o.value);
-  const c = el('div', 'mc');
-  const pill = el('span', 'pill ' + (r ? r.tier : 'info'), r ? r.text : 'Measured');
-  const val = el('div', 'mc-val', fmt(k, 0));
-  const row = el('div', 'mc-top'); row.append(val, pill);
-  c.append(el('div', 'mc-label', d.label), row);
-  let mk;
-  if (d.lo !== undefined) {
-    const span = d.hi - d.lo, lo = d.lo - span * 1.5, hi = d.hi + span * 1.5;
-    const pos = (x) => Math.min(100, Math.max(0, (x - lo) / (hi - lo) * 100));
-    const gauge = el('div', 'gauge'); const band = el('div', 'band');
-    band.style.left = pos(d.lo) + '%'; band.style.width = (pos(d.hi) - pos(d.lo)) + '%';
-    mk = el('div', 'mk'); mk.style.background = r ? `var(--${r.tier})` : 'var(--tx)';
-    gauge.append(band, mk);
-    const gl = el('div', 'g-lbl'); gl.append(el('span', '', d.low ? '← ' + d.low.split(' (')[0] : ''), el('span', '', `${d.unscored ? 'typical' : 'ideal'} ${fmt(k, d.lo)}–${fmt(k, d.hi)}`));
-    c.append(gauge, gl);
-    mk._to = pos(o.value);
+function busy(title, body, ratio) { $('busyTitle').textContent = title; $('busyBody').textContent = body; $('loadBar').style.transform = `scaleX(${ratio})`; }
+function problem(title, body) { $('probTitle').textContent = title; $('probBody').textContent = body; go('problem', 'replace'); }
+
+async function handleFiles(files) {
+  const from = state.screen;
+  go('busy', ['problem', 'results', 'scan', 'camera'].includes(from) ? 'replace' : 'push');
+  const stop = onProgress((p) => { if (!p.ready) busy('Loading the face model', `${Math.round(p.ratio * 100)}%. This only happens once.`, p.ratio); });
+  try { await load(); } catch { stop(); return engineFailed(); }
+  stop();
+  const found = []; let unreadable = 0;
+  for (let i = 0; i < files.length; i++) {
+    busy('Finding your face', files.length > 1 ? `Photo ${i + 1} of ${files.length}` : '', (i + .5) / files.length);
+    await new Promise((r) => setTimeout(r, 30));           // let the screen paint before the heavy work
+    try { found.push(...await readFile(files[i])); } catch { unreadable++; }
   }
-  let info = d.info || '';
-  if (k === 'canthal_tilt_deg' && S.canthal_tilt_right_deg) info = `Right ${fmt(k, S.canthal_tilt_right_deg.value)}, left ${fmt(k, S.canthal_tilt_left_deg.value)}. ` + info;
-  if (o.n > 1) info += ` Range across photos ${fmt(k, o.min)} to ${fmt(k, o.max)}.`;
-  if (info) c.append(el('p', 'mc-info', info.trim()));
-  c._reveal = () => { countUp(val, o.value, (x) => fmt(k, x), 1100); if (mk) mk.style.left = mk._to + '%'; };
-  return c;
+  if (state.screen !== 'busy') return;                     // user went back
+  if (state.append && !found.some((i) => i.rec.status === 'ok')) { toast('No usable face in those photos'); return go('results', 'replace'); }
+  if (!found.length) return problem(unreadable === files.length ? 'Those files wouldn’t open' : 'No face found',
+    unreadable === files.length ? 'Try a JPG or PNG photo, or use the camera.' : 'Use a clear, well-lit photo where your whole face is visible, from hairline to chin.');
+  begin(found);
+}
+function begin(found) {
+  const items = state.append ? [...state.items, ...found] : found;
+  const ok = items.filter((i) => i.rec.status === 'ok');
+  if (!ok.length) return problem('Your head is turned too far', 'Measurements need a photo taken from straight ahead, with the camera at eye level.');
+  state.items = items; state.append = false;
+  state.heroId = ok.reduce((a, b) => (b.rec.weight > a.rec.weight ? b : a)).id;
+  compute(); startScan();
+  const skipped = items.length - ok.length;
+  if (skipped) toast(`${skipped} photo${skipped > 1 ? 's' : ''} left out: head turned too far`);
+}
+const hero = () => state.items.find((i) => i.id === state.heroId);
+function compute() {
+  const S = summarise(state.items.map((i) => i.rec));
+  const v = Object.fromEntries(Object.entries(S).map(([k, o]) => [k, o.value]));
+  state.R = { S, v, score: scores(v), used: state.items.filter((i) => i.rec.status === 'ok').length };
 }
 
-function renderImprove(hc, tips) {
-  const box = $('haircut'); box.replaceChildren();
-  const head = el('div', 'hc-head'); const hl = el('div');
-  hl.append(el('p', 'eyebrow', 'Haircut plan'), el('h3', '', `${hc.shape.name} face`), el('p', '', 'Built with the 4-step method: facial thirds, cheekbone width, jaw, then head shape.'));
-  head.append(hl); box.append(head);
-  const steps = el('div', 'hc-steps');
-  hc.steps.forEach((s, i) => { const d = el('div', 'hc-step'); d.append(el('span', 'n', `STEP ${i + 1}`), el('b', '', s.t), el('p', '', s.d)); steps.append(d); });
-  box.append(steps);
-  if (hc.styles.length) {
-    const st = el('div', 'styles'); st.append(el('span', 'lbl', 'Ask for'));
-    hc.styles.forEach((x) => st.append(el('span', '', x))); box.append(st);
-  }
-  if (hc.extras.length) { const ul = el('ul', 'extras'); hc.extras.forEach((x) => ul.append(el('li', '', x))); box.append(ul); }
-  $('grooming').replaceChildren(...tips.map((t) => { const d = el('div', 'tip'); d.append(el('span', 'area', t.area), el('b', '', t.title), el('p', '', t.body)); return d; }));
+// ================= guided scan =================
+const scan = { raf: 0 };
+const STAGES = [
+  { key: 'map', ms: 3000, title: 'Mapping your face', body: '478 points lock on to your features. Every number comes from the distances and angles between them.', val: () => '478 points placed' },
+  { key: 'thirds', title: 'Facial thirds', body: 'Hairline to brows, brows to nose, nose to chin. In classical proportion the three are equal.', val: (v) => v.upper_third_pct ? `${v.upper_third_pct.toFixed(0)}, ${v.middle_third_pct.toFixed(0)} and ${v.lower_third_pct.toFixed(0)}%` : 'Hairline hidden, so two of three measured' },
+  { key: 'eyes', title: 'Eye angle and spacing', body: 'The line from inner to outer corner is your canthal tilt. The gap is compared with the width of one eye.', val: (v) => `${signed(v.canthal_tilt_deg)}° tilt, gap ${v.intercanthal_to_eye.toFixed(2)}× an eye` },
+  { key: 'width', title: 'Cheekbones and jaw', body: 'How far your jaw narrows from your cheekbones does most of the work in deciding your face shape.', val: (v) => `Jaw is ${(v.jaw_to_cheek * 100).toFixed(0)}% of cheekbone width` },
+  { key: 'nose', title: 'Nose and mouth', body: 'Mouth width is compared with nose width, and your nose with the gap between your eyes.', val: (v) => `Mouth is ${v.mouth_to_nose.toFixed(2)}× nose width` },
+  { key: 'symmetry', title: 'Symmetry', body: 'One side is mirrored onto the other to see how far they differ. Nobody lines up perfectly.', val: (v) => `${v.asymmetry_pct.toFixed(1)}% average difference` },
+];
+const signed = (x) => (x > 0 ? '+' : '') + x.toFixed(1);
+function startScan() {
+  go('scan', 'replace');
+  const it = hero(), cv = $('scanCanvas'), v = state.R.v;
+  $('scanCount').textContent = state.R.used > 1 ? `Averaging ${state.R.used} ${/^Camera/.test(it.name) ? 'frames' : 'photos'}` : 'Measuring 1 photo';
+  const bars = STAGES.map(() => { const i = el('i'), b = el('b'); i.append(b); return b; });
+  $('segs').replaceChildren(...bars.map((b) => b.parentElement));
+  let n = -1, t0 = 0, from = null, prevKey = null, shown = false;
+  const target = (i, W, H) => view(it, focus(it, STAGES[i].key), W, H, .37, .5);
+  const next = (now, W, H) => {
+    if (n >= 0) { prevKey = STAGES[n].key; from = current(now, W, H); }
+    n++; t0 = now; shown = false;
+    if (n >= STAGES.length) { finishScan(); return false; }
+    $('scanTitle').textContent = STAGES[n].title; $('scanBody').textContent = STAGES[n].body; $('scanVal').textContent = '';
+    const c = document.querySelector('.scan-card'); c.classList.remove('swap'); void c.offsetWidth; c.classList.add('swap');
+    return true;
+  };
+  const current = (now, W, H) => { const to = target(n, W, H); return from && !reduced ? mixView(from, to, easeInOut((now - t0) / 900)) : to; };
+  const frame = (now) => {
+    const { g, W, H } = fit(cv);
+    if (n < 0 && !next(now, W, H)) return;
+    const S = STAGES[n], ms = S.ms || 4400;
+    if (now - t0 > ms || scan.tap) { scan.tap = false; if (!next(now, W, H)) return; }
+    const t = now - t0, vw = current(now, W, H);
+    photo(g, it, vw, W, H, .3);
+    if (prevKey) layer(g, it, vw, W, H, prevKey, 1, v, 1 - t / 280);
+    const delay = n ? 550 : 200, p = clamp((t - delay) / (S.key === 'map' ? 1900 : 1500));
+    layer(g, it, vw, W, H, STAGES[n].key, reduced ? 1 : p, v);
+    if (p > .75 && !shown) { shown = true; $('scanVal').textContent = STAGES[n].val(v); }
+    bars.forEach((b, i) => b.style.transform = `scaleX(${i < n ? 1 : i > n ? 0 : clamp(t / (STAGES[n].ms || 4400))})`);
+    scan.raf = requestAnimationFrame(frame);
+  };
+  scan.tap = false; cancelAnimationFrame(scan.raf); scan.raf = requestAnimationFrame(frame);
 }
+$('scanCanvas').onclick = () => { scan.tap = true; };
+$('skipBtn').onclick = () => { cancelAnimationFrame(scan.raf); finishScan(); };
+function finishScan() { go('results', 'replace'); showTab('summary'); renderResults(true); document.querySelectorAll('.pane').forEach((p) => p.scrollTop = 0); }
 
-// ================= report controls =================
-$('linesBtn').onclick = () => { showLines = !showLines; $('linesBtn').classList.toggle('on', showLines); drawReportPhoto(); };
-$('hairBtn').onclick = () => { picking = !picking; $('hairHint').hidden = !picking; $('hairBtn').classList.toggle('on', picking); drawReportPhoto(); };
-$('reportCanvas').onclick = (e) => {
-  if (!picking) return;
-  const it = hero(), cv = $('reportCanvas'), b = cv.getBoundingClientRect(), cr = cropFor(it);
-  const k = cr.w / b.width;
-  it.manualHair = [cr.x + (e.clientX - b.left) * k, cr.y + (e.clientY - b.top) * k];
-  it.rec = analyseFace(it.landmarks, it.canvas.width, it.canvas.height, it.imgData, it.manualHair);
-  picking = false; renderReport(false);
+// ================= results =================
+const LAYERS = [['thirds', 'Thirds'], ['eyes', 'Eyes'], ['width', 'Width'], ['nose', 'Nose and mouth'], ['symmetry', 'Symmetry'], ['map', 'Mesh'], ['', 'None']];
+const T = { // short name, photo layer, group
+  upper_third_pct: ['Upper third', 'thirds', 'Thirds'], middle_third_pct: ['Middle third', 'thirds', 'Thirds'], lower_third_pct: ['Lower third', 'thirds', 'Thirds'],
+  mid_to_lower: ['Middle to lower third', 'thirds', 'Thirds'], philtrum_to_chin: ['Upper lip to chin', 'thirds', 'Thirds'],
+  canthal_tilt_deg: ['Canthal tilt', 'eyes', 'Eyes'], intercanthal_to_eye: ['Eye spacing', 'eyes', 'Eyes'], esr: ['Pupils to face width', 'eyes', 'Eyes'],
+  eye_to_face_width: ['Eye width', 'eyes', 'Eyes'], eye_aspect: ['Eye openness', 'eyes', 'Eyes'], brow_height: ['Brow height', 'eyes', 'Eyes'], brow_tilt_deg: ['Brow tilt', 'eyes', 'Eyes'],
+  face_w_to_h: ['Face width to length', 'width', 'Shape'], jaw_to_cheek: ['Jaw to cheekbones', 'width', 'Shape'], forehead_to_cheek: ['Forehead to cheekbones', 'width', 'Shape'],
+  fwhr: ['Midface width (FWHR)', 'width', 'Shape'], midface_ratio: ['Midface length', 'width', 'Shape'], chin_angle_deg: ['Jaw taper', 'width', 'Shape'],
+  nose_to_intercanthal: ['Nose to eye gap', 'nose', 'Nose and mouth'], nose_len_to_face: ['Nose length', 'nose', 'Nose and mouth'], mouth_to_nose: ['Mouth to nose', 'nose', 'Nose and mouth'],
+  mouth_to_ipd: ['Mouth to pupils', 'nose', 'Nose and mouth'], lip_lower_to_upper: ['Lower to upper lip', 'nose', 'Nose and mouth'],
+  asymmetry_pct: ['Asymmetry', 'symmetry', 'Other'], cheek_hollow_pct: ['Cheek definition', 'width', 'Other'], jaw_definition_pct: ['Jawline definition', 'width', 'Other'],
+  ipd_mm: ['Pupil distance', 'eyes', 'Other'], cheek_width_mm: ['Cheekbone width', 'width', 'Other'], jaw_width_mm: ['Jaw width', 'width', 'Other'], face_height_mm: ['Face length', 'thirds', 'Other'], midface_height_mm: ['Midface length', 'nose', 'Other'],
 };
-$('replayBtn').onclick = startScan;
-$('addBtn').onclick = () => $('file').click();
-['texture', 'headBack', 'glasses'].forEach((id) => $(id).onchange = () => renderReport(false));
-addEventListener('resize', () => { if (!$('report').hidden) drawReportPhoto(); });
-$('exportBtn').onclick = () => {
-  if (!report) return;
-  const perPhoto = items.map((i) => ({ name: i.name, status: i.rec.status, yaw: i.rec.yaw, pitch: i.rec.pitch, hairline: i.rec.hairSource, metrics: i.rec.metrics }));
-  const a = document.createElement('a');
-  a.href = URL.createObjectURL(new Blob([JSON.stringify({ ...report, perPhoto }, null, 2)], { type: 'application/json' }));
-  a.download = 'face-ratios.json'; a.click(); setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+const GROUPS = ['All', 'Thirds', 'Eyes', 'Shape', 'Nose and mouth', 'Other'];
+const WORD = { ideal: 'In range', near: 'Close', off: 'Outside' };
+const fmt = (k, x) => {
+  const u = METRICS[k].unit;
+  if (u === '°') return (/tilt/.test(k) && x > 0 ? '+' : '') + x.toFixed(1) + '°';
+  if (u === '%') return x.toFixed(1) + '%';
+  if (u === ' mm') return x.toFixed(0) + ' mm';
+  return x.toFixed(2);
 };
-function reset() { items.length = 0; heroId = null; picking = false; report = null; show('landing'); status('Ready. Your photos stay on this device.'); }
-$('clearBtn').onclick = reset;
+const cap = (s) => s ? s[0].toUpperCase() + s.slice(1) : s;
+const tierOf = (s) => (s >= 80 ? 'ideal' : s >= 55 ? 'near' : 'off');
+const word = (k, r) => !r ? 'Estimate' : r.tier === 'ideal' && METRICS[k].unscored ? 'Typical' : WORD[r.tier];
 
-loadModel().catch((e) => status('Could not load the face model: ' + e.message, true));
+function showTab(t) {
+  state.tab = t;
+  for (const k of ['summary', 'measures', 'plan']) { $('pane-' + k).hidden = k !== t; $('tab-' + k).setAttribute('aria-selected', k === t); }
+  if (t === 'summary' && state.R) drawPhoto();
+}
+document.querySelectorAll('[data-tab]').forEach((b) => b.onclick = () => { if (state.tab === b.dataset.tab) $('pane-' + state.tab).scrollTo({ top: 0, behavior: reduced ? 'auto' : 'smooth' }); else showTab(b.dataset.tab); });
+
+let photoRaf = 0;
+function drawPhoto(animate) {
+  cancelAnimationFrame(photoRaf);
+  const it = hero(), cv = $('photoCanvas'); let t0 = 0;
+  const frame = (now) => {
+    t0 ||= now;
+    const { g, W, H } = fit(cv); if (!W) return;
+    const p = animate && !reduced ? clamp((now - t0) / 1100) : 1;
+    photo(g, it, view(it, focus(it, 'thirds'), W, H, .43, .66), W, H, state.layer ? .2 : 0);
+    layer(g, it, view(it, focus(it, 'thirds'), W, H, .43, .66), W, H, state.layer, p, state.R.v);
+    if (p < 1) photoRaf = requestAnimationFrame(frame);
+  };
+  photoRaf = requestAnimationFrame(frame);
+}
+function chips(box, list, cur, pick) {
+  box.replaceChildren(...list.map(([k, name]) => { const b = button('chip', name, () => { box.querySelectorAll('.chip').forEach((c) => c.setAttribute('aria-pressed', c === b)); b.scrollIntoView({ behavior: reduced ? 'auto' : 'smooth', inline: 'center', block: 'nearest' }); pick(k); }); b.setAttribute('aria-pressed', k === cur); return b; }));
+}
+function countUp(node, to) {
+  if (reduced) { node.textContent = Math.round(to); return; }
+  const t0 = performance.now();
+  const f = (now) => { const p = clamp((now - t0) / 1100); node.textContent = Math.round(to * (1 - Math.pow(1 - p, 4))); if (p < 1) requestAnimationFrame(f); };
+  requestAnimationFrame(f);
+}
+function section(title, text) { const s = el('section', 'sec'); s.append(el('h2', '', title)); if (text) s.append(el('p', '', text)); return s; }
+function row(k) {
+  const x = state.R.v[k], r = rate(k, x), b = button('mrow', undefined, () => openMetric(k));
+  const w = el('span', 'w', r ? cap(r.tier === 'ideal' ? `Reference ${fmt(k, METRICS[k].lo)} to ${fmt(k, METRICS[k].hi)}` : r.text) : 'Scaled from iris size');
+  b.append(el('span', 'n', T[k][0]), el('span', 'v', fmt(k, x)), icon(CHEV), w, el('span', 'st c-' + (r?.tier || 'info'), word(k, r)));
+  return b;
+}
+
+function renderResults(animate) {
+  const { v, score } = state.R, plan = haircut(v, state.opts), shape = plan.shape;
+  state.R.plan = plan;
+  $('shapeName').textContent = shape.name === 'Unknown' ? 'Not set' : shape.name.replace(' (square jaw)', '');
+  animate ? countUp($('scoreNum'), score.overall) : $('scoreNum').textContent = Math.round(score.overall);
+  chips($('layerChips'), LAYERS, state.layer, (k) => { state.layer = k; drawPhoto(true); });
+  drawPhoto(animate);
+
+  // summary
+  const body = $('summaryBody'); body.replaceChildren();
+  const why = el('p', 'first', shape.why); body.append(why);
+  if (shape.name === 'Unknown') body.append(button('btn', 'Set hairline', editHairline));
+  if (v.upper_third_pct !== undefined) {
+    const vals = [v.upper_third_pct, v.middle_third_pct, v.lower_third_pct], names = ['Upper', 'Middle', 'Lower'];
+    const hi = vals.indexOf(Math.max(...vals)), lo = vals.indexOf(Math.min(...vals)), spread = vals[hi] - vals[lo];
+    const s = section('Facial thirds', spread < 4 ? 'Your thirds are close to even.' : `Your ${names[hi].toLowerCase()} third is the longest and your ${names[lo].toLowerCase()} third the shortest, ${spread.toFixed(0)} points apart.`);
+    const bar = el('div', 'thirds');
+    vals.forEach((x, i) => { const d = el('div'); d.style.flexGrow = x; d.append(el('b', '', x.toFixed(0) + '%'), el('span', '', names[i])); bar.append(d); });
+    s.append(bar, el('p', 'small', 'Classical reference: 33% each'));
+    if (!state.items.some((i) => i.manualHair)) { const f = button('btn', 'Hair over your forehead? Set hairline', editHairline); f.style.marginTop = '12px'; s.append(f); }
+    body.append(s);
+  }
+  const rated = Object.keys(T).filter((k) => k in v && METRICS[k].lo !== undefined && !METRICS[k].unscored);
+  const gap = (k) => { const m = METRICS[k], mid = (m.lo + m.hi) / 2; return Math.abs(v[k] - mid) / (m.hi - m.lo); };
+  const sorted = [...rated].sort((a, b) => gap(a) - gap(b));
+  const rows = (title, text, ks) => { if (!ks.length) return; const s = section(title, text), r = el('div', 'rows'); ks.forEach((k) => r.append(row(k))); s.append(r); body.append(s); };
+  rows('Closest to the reference', '', sorted.filter((k) => rate(k, v[k]).tier === 'ideal').slice(0, 3));
+  rows('What makes you distinct', 'Your numbers that sit furthest from the average range.', sorted.filter((k) => rate(k, v[k]).tier !== 'ideal').reverse().slice(0, 3));
+
+  const cs = section('Proportion match', 'How near each area is to classical reference ranges. It describes geometry, not attractiveness.'), cats = el('div', 'cats');
+  for (const [name, x] of Object.entries(score.cats)) {
+    const c = el('div', 'cat t-' + tierOf(x)), t = el('div', 'track'), f = el('i'); t.append(f);
+    c.append(el('span', '', name.replace('&', 'and')), el('span', '', Math.round(x)), t); cats.append(c);
+    requestAnimationFrame(() => requestAnimationFrame(() => f.style.transform = `scaleX(${x / 100})`));
+  }
+  cs.append(cats); body.append(cs);
+  const go2 = section('Next: your haircut', 'These numbers turn into a cut to ask for, and why it suits you.');
+  const pb = button('btn primary', 'See your plan', () => showTab('plan')); pb.style.marginTop = '14px'; go2.append(pb); body.append(go2);
+
+  chips($('groupChips'), GROUPS.map((x) => [x, x]), state.group, (k) => { state.group = k; renderMeasures(); $('pane-measures').scrollTop = 0; });
+  renderMeasures(); renderPlan();
+}
+
+function renderMeasures() {
+  const list = $('measureList'); list.replaceChildren();
+  GROUPS.slice(1).filter((x) => state.group === 'All' || state.group === x).forEach((gName, i) => {
+    const ks = Object.keys(T).filter((k) => T[k][2] === gName && k in state.R.v); if (!ks.length) return;
+    const s = section(gName, gName === 'Other' ? 'Sizes are estimates. Definition changes with lighting.' : ''), r = el('div', 'rows');
+    if (!i) s.classList.add('first'); ks.forEach((k) => r.append(row(k))); s.append(r); list.append(s);
+  });
+}
+
+function openMetric(k) {
+  const { S, v } = state.R, m = METRICS[k], x = v[k], r = rate(k, x);
+  openSheet(T[k][0], (b, body) => {
+    const cv = el('canvas', 'zoom'); body.prepend(cv);
+    const it = hero(); let t0 = 0;
+    const f = (now) => {
+      if (!cv.isConnected) return; t0 ||= now;
+      const { g, W, H } = fit(cv), key = T[k][1], fo = focus(it, key), vw = view(it, fo, W, H, .5, key === 'thirds' || key === 'symmetry' ? .92 : .7);
+      const p = reduced ? 1 : clamp((now - t0 - 250) / 1000);
+      photo(g, it, vw, W, H, .22); layer(g, it, vw, W, H, key, p, v); if (p < 1) requestAnimationFrame(f);
+    };
+    requestAnimationFrame(f);
+    const big = el('div', 'big'); big.append(el('b', '', fmt(k, x)), el('span', 'c-' + (r?.tier || 'info'), r && r.tier !== 'ideal' ? cap(r.text) : word(k, r))); b.append(big);
+    if (m.lo !== undefined) {
+      const span = m.hi - m.lo, lo = m.lo - span * 1.5, hi = m.hi + span * 1.5, pos = (q) => clamp((q - lo) / (hi - lo)) * 100;
+      const ga = el('div', 'gauge'), band = el('div', 'band'), mk = el('div', 'mk');
+      band.style.left = pos(m.lo) + '%'; band.style.width = pos(m.hi) - pos(m.lo) + '%'; mk.style.left = clamp(pos(x), 3, 97) + '%'; ga.append(band, mk);
+      b.append(ga, el('p', 'g-lbl', `${m.unscored ? 'Typical' : 'Reference'} range ${fmt(k, m.lo)} to ${fmt(k, m.hi)}`));
+    }
+    const label = m.label.replace(/ \(.*?hairline found\)/, '').replaceAll('÷', 'divided by').replaceAll('→', 'to');
+    b.append(el('h3', '', 'What it measures'), el('p', '', label + '. ' + (m.info || '').replaceAll('÷', 'divided by').replace('Ideal is', 'The reference is').replace('Ideal:', 'Reference:')));
+    if (k === 'canthal_tilt_deg') b.append(el('h3', '', 'Each eye'), el('p', '', `Right ${fmt(k, v.canthal_tilt_right_deg)}, left ${fmt(k, v.canthal_tilt_left_deg)}.`));
+    if (S[k].n > 1) b.append(el('h3', '', 'Across your shots'), el('p', '', `${fmt(k, S[k].min)} to ${fmt(k, S[k].max)} over ${S[k].n} images. The result is the middle value.`));
+  });
+}
+
+// ================= plan =================
+function segmented(label, list, cur, pick) {
+  const o = el('div', 'opt'), s = el('div', 'seg'); s.setAttribute('role', 'group'); s.setAttribute('aria-label', label);
+  list.forEach(([k, name]) => { const b = button('', name, () => { s.querySelectorAll('button').forEach((q) => q.setAttribute('aria-pressed', q === b)); pick(k); renderPlan(true); }); b.setAttribute('aria-pressed', k === cur); s.append(b); });
+  o.append(el('p', '', label), s); return o;
+}
+function renderPlan(bodyOnly) {
+  const { v } = state.R, o = state.opts, plan = haircut(v, o), tips = improvements(v, o, plan.shape.name);
+  if (!bodyOnly) $('planOpts').replaceChildren(
+    segmented('Hair texture', [['straight', 'Straight'], ['wavy', 'Wavy'], ['curly', 'Curly'], ['coily', 'Coily']], o.texture, (k) => o.texture = k),
+    segmented('Back of your head', [['flat', 'Flat'], ['round', 'Round'], ['unknown', 'Not sure']], o.headBack, (k) => o.headBack = k),
+    segmented('Glasses', [[false, 'No'], [true, 'Yes']], o.glasses, (k) => o.glasses = k));
+  const b = $('planBody'); b.replaceChildren();
+  const ask = el('div', 'ask');
+  if (plan.styles.length) {
+    ask.append(el('p', '', 'Ask your barber for'), el('h2', '', plan.styles[0]));
+    if (plan.styles.length > 1) ask.append(el('p', 'alt', `Also works: ${plan.styles.slice(1).map((x) => x[0].toLowerCase() + x.slice(1)).join(', ')}`));
+  } else { ask.append(el('p', '', 'One step left'), el('h2', '', 'Set your hairline to get a cut')); const h = button('btn primary', 'Set hairline', editHairline); ask.append(h); }
+  b.append(ask);
+  const w = section('Why this suits you'), ul = el('ul', 'why');
+  plan.steps.forEach((s) => { const li = el('li'); li.append(el('b', '', s.t), el('span', '', s.d)); ul.append(li); }); w.append(ul); b.append(w);
+  if (plan.extras.length) { const e = section('Tell your barber'), u = el('ul', 'why'); plan.extras.forEach((x) => { const [h, ...rest] = x.split(': '), li = el('li'); li.append(el('b', '', h), el('span', '', cap(rest.join(': ')))); u.append(li); }); e.append(u); b.append(e); }
+  const gr = section('Grooming and styling'); const wrap = el('div');
+  tips.forEach((t) => { const d = el('details'), s = el('summary'), l = el('span', '', t.title); l.append(el('small', '', t.area)); s.append(l, icon(CHEV_DOWN)); d.append(s, el('p', '', t.body)); wrap.append(d); });
+  gr.append(wrap); b.append(gr);
+}
+
+// ================= sheet =================
+const sheet = { open: false, last: null };
+function openSheet(title, build) {
+  const body = $('sheetBody'), h = el('h2', '', title); h.id = 'sheetTitle';
+  body.replaceChildren(h); build({ append: (...n) => body.append(...n) }, body); body.scrollTop = 0;
+  if (!sheet.open) sheet.last = document.activeElement;
+  sheet.open = true; const s = $('sheet'); s.style.transform = ''; s.inert = false; s.classList.add('on'); $('scrim').classList.add('on');
+  document.querySelectorAll('.screen').forEach((x) => x.inert = true); s.focus({ preventScroll: true });
+}
+function closeSheet() {
+  if (!sheet.open) return; sheet.open = false;
+  const s = $('sheet'); s.style.transform = ''; s.classList.remove('on', 'drag'); s.inert = true; $('scrim').classList.remove('on');
+  document.querySelectorAll('.screen').forEach((x) => x.inert = false); sheet.last?.focus?.({ preventScroll: true });
+}
+$('scrim').onclick = closeSheet;
+addEventListener('keydown', (e) => { if (e.key === 'Escape') closeSheet(); });
+{ // drag to dismiss, 1:1 with the finger; a flick counts even over a short distance
+  const s = $('sheet'), g = $('grab'); let y0 = null, hist = [];
+  g.onpointerdown = (e) => { g.setPointerCapture(e.pointerId); y0 = e.clientY; hist = [[e.timeStamp, 0]]; s.classList.add('drag'); };
+  g.onpointermove = (e) => { if (y0 === null) return; const d = e.clientY - y0; s.style.transform = `translateY(${d > 0 ? d : d * .15}px)`; hist.push([e.timeStamp, d]); if (hist.length > 5) hist.shift(); };
+  g.onpointerup = g.onpointercancel = () => {
+    if (y0 === null) return; y0 = null; s.classList.remove('drag');
+    const [a, b] = [hist[0], hist[hist.length - 1]], vel = (b[1] - a[1]) / Math.max(1, b[0] - a[0]);
+    if (b[1] + vel * 200 > s.offsetHeight * .4) closeSheet(); else s.style.transform = '';
+  };
+}
+
+// ================= scan options =================
+function openMenu() {
+  openSheet('Scan options', (b) => {
+    const strip = el('div', 'photos');
+    state.items.forEach((it, i) => {
+      const ok = it.rec.status === 'ok', d = el('div', 'ph' + (ok ? '' : ' bad') + (it.id === state.heroId ? ' cur' : ''));
+      const pick = button(it.id === state.heroId ? 'sel' : '', undefined, () => { if (!ok) return toast('Head turned too far to measure'); state.heroId = it.id; drawPhoto(); openMenu(); });
+      pick.setAttribute('aria-label', `Show photo ${i + 1}`);
+      const cv = el('canvas'); pick.append(cv); d.append(pick);
+      if (state.items.length > 1) d.append(button('rm', ok ? 'Remove' : 'Turned away', () => {
+        const left = state.items.filter((x) => x !== it); if (!left.some((x) => x.rec.status === 'ok')) return toast('Keep at least one usable photo');
+        state.items = left; if (it.id === state.heroId) state.heroId = left.find((x) => x.rec.status === 'ok').id; compute(); renderResults(); openMenu();
+      }));
+      strip.append(d);
+      requestAnimationFrame(() => { const { g, W, H } = fit(cv, 88, 108); photo(g, it, view(it, focus(it, 'thirds'), W, H, .5, .8), W, H); });
+    });
+    b.append(strip, button('btn', 'Adjust hairline', editHairline), button('btn', 'Replay scan', () => { closeSheet(); startScan(); }), button('btn', 'Add photos', () => { closeSheet(); pickFiles(true); }),
+      button('btn', 'Download numbers', download), button('btn', 'New scan', () => { closeSheet(); state.items = []; state.R = null; $('prepNote').textContent = ''; go('prep', 'replace'); }));
+  });
+}
+$('menuBtn').onclick = openMenu;
+
+// Drag the line to the hairline; the same position is applied to every photo in the scan.
+function editHairline() {
+  const it = hero(), P = it.rec.P, top = P[IDX.FOREHEAD_TOP], chin = P[IDX.MENTON];
+  const ax = (Q) => { const a = Q[IDX.FOREHEAD_TOP], c = Q[IDX.MENTON], L = Math.hypot(c[0] - a[0], c[1] - a[1]); return { a, L, u: [(c[0] - a[0]) / L, (c[1] - a[1]) / L] }; };
+  const A = ax(P), h = it.rec.hairline || top;
+  let t = ((h[0] - A.a[0]) * A.u[0] + (h[1] - A.a[1]) * A.u[1]) / A.L;
+  const at = (B) => [B.a[0] + B.u[0] * t * B.L, B.a[1] + B.u[1] * t * B.L];
+  openSheet('Set your hairline', (b) => {
+    const cv = el('canvas', 'zoom tall'); cv.tabIndex = 0; cv.setAttribute('role', 'slider'); cv.setAttribute('aria-label', 'Hairline position, use up and down arrows');
+    let k = 1;
+    const draw = () => { const { g, W, H } = fit(cv); if (!W) return; const vw = view(it, focus(it, 'thirds'), W, H, .56, .62); k = vw.k; photo(g, it, vw, W, H, .1); hairHandle(g, { rec: { P, hairline: at(A) } }, vw, W, H); cv.setAttribute('aria-valuenow', Math.round(-t * 100)); };
+    const move = (px) => { t = clamp(t + px / k / A.L, -.6, .2); draw(); };
+    let y = null;
+    cv.onpointerdown = (e) => { cv.setPointerCapture(e.pointerId); y = e.clientY; };
+    cv.onpointermove = (e) => { if (y === null) return; move(e.clientY - y); y = e.clientY; };
+    cv.onpointerup = cv.onpointercancel = () => { y = null; };
+    cv.onkeydown = (e) => { const d = { ArrowUp: -2, ArrowDown: 2 }[e.key]; if (d) { e.preventDefault(); move(d); } };
+    b.append(el('p', '', 'Drag the line to where your forehead meets your hair.'), cv, button('btn primary', 'Save', () => {
+      for (const x of state.items) if (x.rec.status === 'ok') { x.manualHair = at(ax(x.rec.P)); remeasure(x); }
+      compute(); renderResults(); closeSheet(); toast('Hairline updated');
+    }));
+    requestAnimationFrame(draw);
+  });
+}
+function download() {
+  const { S, score, plan } = state.R;
+  const data = { faceShape: plan.shape.name, proportionMatch: score, measurements: S, haircut: plan, options: state.opts };
+  const a = el('a'); a.href = URL.createObjectURL(new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' })); a.download = 'facet.json'; a.click(); setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+}
+
+addEventListener('resize', () => { if (state.screen === 'camera') layoutGuide(); if (state.screen === 'results') drawPhoto(); });
+history.replaceState({ screen: 'welcome' }, ''); go('welcome', 'none');
+load().catch(() => {});                                  // download in the background while they read the first screens
+if ('serviceWorker' in navigator && location.protocol === 'https:') navigator.serviceWorker.register('sw.js').catch(() => {});
