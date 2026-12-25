@@ -421,5 +421,6 @@ function download() {
 
 addEventListener('resize', () => { if (state.screen === 'camera') layoutGuide(); if (state.screen === 'results') drawPhoto(); });
 history.replaceState({ screen: 'welcome' }, ''); go('welcome', 'none');
-load().catch(() => {});                                  // download in the background while they read the first screens
-if ('serviceWorker' in navigator && location.protocol === 'https:') navigator.serviceWorker.register('sw.js').catch(() => {});
+const ready = load().catch(() => {});                    // download in the background while they read the first screens
+// Save for offline once the face model is in, so its files come from the browser's cache instead of downloading twice.
+if ('serviceWorker' in navigator && location.protocol === 'https:') ready.then(() => navigator.serviceWorker.register('sw.js')).catch(() => {});
