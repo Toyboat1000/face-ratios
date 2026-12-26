@@ -1,9 +1,9 @@
 // Offline support. The big model files are cached once; app files always try the network first so updates show up.
 const CACHE = 'facet-v1';
 // Everything the app needs, saved on the first visit. Add new files here.
-const APP = ['./', 'style.css', 'app.js', 'engine.js', 'camera.js', 'draw.js', 'mesh-data.js', 'analysis.js', 'haircut.js',
+const APP = ['./', 'style.css', 'app.js', 'engine.js', 'camera.js', 'draw.js', 'mesh-data.js', 'analysis.js', 'haircut.js', 'hair.js', 'styles.js',
   'manifest.webmanifest', 'icons/favicon.png', 'icons/icon-192.png', 'icons/icon-512.png', 'icons/apple-touch-icon.png'];
-const VENDOR = ['vision_bundle.mjs', 'face_landmarker.task', 'wasm/vision_wasm_internal.js', 'wasm/vision_wasm_internal.wasm']
+const VENDOR = ['vision_bundle.mjs', 'face_landmarker.task', 'hair_segmenter.tflite', 'wasm/vision_wasm_internal.js', 'wasm/vision_wasm_internal.wasm']
   .map((f) => 'vendor/mediapipe/' + f);
 self.addEventListener('install', (e) => e.waitUntil((async () => {
   const cache = await caches.open(CACHE);
@@ -21,12 +21,13 @@ self.addEventListener('fetch', (e) => {
   if (e.request.method !== 'GET' || url.origin !== location.origin) return;
   e.respondWith((async () => {
     const cache = await caches.open(CACHE);
-    if (url.pathname.includes('/vendor/')) {
+    const vendor = url.pathname.includes('/vendor/');
+    if (vendor) {
       const hit = await cache.match(e.request);
       if (hit) return hit;
     }
     try {
-      const res = await fetch(e.request);
+      const res = await (vendor ? fetch(e.request) : fetch(e.request, { cache: 'no-cache' }));     // always check for a newer version, so files never mix
       if (res.ok) e.waitUntil(cache.put(e.request, res.clone()));
       return res;
     } catch (err) {

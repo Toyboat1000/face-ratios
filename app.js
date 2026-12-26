@@ -2,12 +2,14 @@ import { load, onProgress, readFile, remeasure } from './engine.js';
 import { summarise, rate, scores, METRICS, IDX } from './analysis.js';
 import { haircut, improvements } from './haircut.js';
 import { createCamera, guideRect } from './camera.js';
+import { STYLES, COLORS, styleFor } from './styles.js';
 import { heroMesh, fit, focus, view, mixView, photo, layer, hairHandle, easeInOut, clamp } from './draw.js';
 
 const $ = (id) => document.getElementById(id);
 const reduced = matchMedia('(prefers-reduced-motion: reduce)').matches;
 const state = { screen: null, items: [], heroId: null, append: false, layer: 'thirds', group: 'All', tab: 'summary', R: null,
   opts: { texture: '', headBack: 'unknown', glasses: false } };
+const wide = matchMedia('(min-width: 860px) and (min-height: 480px)');      // computer layout
 const CHEV = 'M9 5l7 7-7 7', CHEV_DOWN = 'M5 9l7 7 7-7';
 
 function el(tag, cls, text) { const e = document.createElement(tag); if (cls) e.className = cls; if (text !== undefined) e.textContent = text; return e; }
@@ -44,10 +46,11 @@ document.querySelectorAll('[data-back]').forEach((b) => b.onclick = () => histor
 $('startBtn').onclick = () => { load().catch(() => {}); $('prepNote').textContent = ''; go('prep'); };
 $('howBtn').onclick = () => openSheet('How Facet works', (b) => {
   const add = (h, p) => b.append(el('h3', '', h), el('p', '', p));
-  add('It stays on your device', 'Your photo is measured by this page, on your phone. It is never uploaded, and the page is blocked from contacting any other server. Close the tab and the photos are gone.');
+  add('It stays on your device', 'Your photo is measured by this page, on your device. It is never uploaded, and the page is blocked from contacting any other server. Close the tab and the photos are gone.');
   add('It measures, it doesn’t judge', 'A face-tracking model places 478 points. Everything after that is distances and angles compared with classical proportion ranges. The match score says how close you are to those averages. It is not a score of how good you look.');
   add('How accurate it is', 'Expect about 3 to 5% error on ratios and 2° on eye angle. Lens distance, expression and hair all shift the numbers, which is why the scan averages several frames. Cheek and jaw definition depend on lighting.');
-  add('Credits', 'Face landmarks by Google MediaPipe, Apache 2.0.');
+  add('About the try-on', 'The page finds your hair, paints it out and draws new strands on a 3D head fitted to your face. It shows shape and length well. It can’t predict exactly how your own hair will sit, and long hair or hair over your ears leaves more guesswork.');
+  add('Credits', 'Face landmarks and hair detection by Google MediaPipe, Apache 2.0.');
 });
 
 const setRing = (r) => { $('ringE').style.strokeDasharray = `${r * 100} 100`; $('ringE').style.opacity = r ? 1 : 0; };
@@ -199,9 +202,19 @@ const word = (k, r) => !r ? 'Estimate' : r.tier === 'ideal' && METRICS[k].unscor
 
 function showTab(t) {
   state.tab = t;
-  for (const k of ['summary', 'measures', 'plan']) { $('pane-' + k).hidden = k !== t; $('tab-' + k).setAttribute('aria-selected', k === t); }
-  if (t === 'summary' && state.R) drawPhoto();
+  for (const k of ['summary', 'measures', 'try', 'plan']) { $('pane-' + k).hidden = k !== t; $('tab-' + k).setAttribute('aria-selected', k === t); }
+  $('stage').dataset.show = t === 'try' ? 'try' : 'photo';
+  if (state.R) { if (t === 'try') openTry(); else if (t === 'summary' || wide.matches) drawPhoto(); }
 }
+// On a computer the photo sits beside the panel and stays put; on a phone it scrolls with its tab.
+const chipsRow = $('layerChips'), portrait = document.querySelector('.portrait');
+function place() {
+  if (wide.matches) $('stage').append(portrait, chipsRow, $('tryStage'));
+  else { $('pane-summary').prepend(portrait, chipsRow); $('pane-try').prepend($('tryStage')); }
+  if (state.screen === 'results' && state.R) showTab(state.tab);
+  if (state.screen === 'camera') layoutGuide();
+}
+wide.addEventListener('change', place);
 document.querySelectorAll('[data-tab]').forEach((b) => b.onclick = () => { if (state.tab === b.dataset.tab) $('pane-' + state.tab).scrollTo({ top: 0, behavior: reduced ? 'auto' : 'smooth' }); else showTab(b.dataset.tab); });
 
 let photoRaf = 0;
@@ -218,6 +231,7 @@ function drawPhoto(animate) {
   };
   photoRaf = requestAnimationFrame(frame);
 }
+const pickLayer = (k) => { state.layer = k; drawPhoto(true); };
 function chips(box, list, cur, pick) {
   box.replaceChildren(...list.map(([k, name]) => { const b = button('chip', name, () => { box.querySelectorAll('.chip').forEach((c) => c.setAttribute('aria-pressed', c === b)); b.scrollIntoView({ behavior: reduced ? 'auto' : 'smooth', inline: 'center', block: 'nearest' }); pick(k); }); b.setAttribute('aria-pressed', k === cur); return b; }));
 }
@@ -240,7 +254,7 @@ function renderResults(animate) {
   state.R.plan = plan;
   $('shapeName').textContent = shape.name === 'Unknown' ? 'Not set' : shape.name.replace(' (square jaw)', '');
   animate ? countUp($('scoreNum'), score.overall) : $('scoreNum').textContent = Math.round(score.overall);
-  chips($('layerChips'), LAYERS, state.layer, (k) => { state.layer = k; drawPhoto(true); });
+  chips($('layerChips'), LAYERS, state.layer, pickLayer);
   drawPhoto(animate);
 
   // summary
@@ -271,8 +285,8 @@ function renderResults(animate) {
     requestAnimationFrame(() => requestAnimationFrame(() => f.style.transform = `scaleX(${x / 100})`));
   }
   cs.append(cats); body.append(cs);
-  const go2 = section('Next: your haircut', 'These numbers turn into a cut to ask for, and why it suits you.');
-  const pb = button('btn primary', 'See your plan', () => showTab('plan')); pb.style.marginTop = '14px'; go2.append(pb); body.append(go2);
+  const go2 = section('Next: your haircut', 'See the cuts that suit your proportions on your own photo.');
+  const pb = button('btn primary', 'Try on haircuts', () => showTab('try')), pl = button('btn', 'See your plan', () => showTab('plan')); pb.style.marginTop = '14px'; pl.style.marginTop = '10px'; go2.append(pb, pl); body.append(go2);
 
   chips($('groupChips'), GROUPS.map((x) => [x, x]), state.group, (k) => { state.group = k; renderMeasures(); $('pane-measures').scrollTop = 0; });
   renderMeasures(); renderPlan();
@@ -288,6 +302,7 @@ function renderMeasures() {
 }
 
 function openMetric(k) {
+  if (wide.matches && state.layer !== T[k][1]) { state.layer = T[k][1]; chips($('layerChips'), LAYERS, state.layer, pickLayer); drawPhoto(true); }
   const { S, v } = state.R, m = METRICS[k], x = v[k], r = rate(k, x);
   openSheet(T[k][0], (b, body) => {
     const cv = el('canvas', 'zoom'); body.prepend(cv);
@@ -330,6 +345,7 @@ function renderPlan(bodyOnly) {
   if (plan.styles.length) {
     ask.append(el('p', '', 'Ask your barber for'), el('h2', '', plan.styles[0]));
     if (plan.styles.length > 1) ask.append(el('p', 'alt', `Also works: ${plan.styles.slice(1).map((x) => x[0].toLowerCase() + x.slice(1)).join(', ')}`));
+    const t = button('btn try-btn', 'Try it on your photo', () => { tryState.style = styleFor(plan.styles[0]); showTab('try'); }); ask.append(t);
   } else { ask.append(el('p', '', 'One step left'), el('h2', '', 'Set your hairline to get a cut')); const h = button('btn primary', 'Set hairline', editHairline); ask.append(h); }
   b.append(ask);
   const w = section('Why this suits you'), ul = el('ul', 'why');
@@ -338,6 +354,91 @@ function renderPlan(bodyOnly) {
   const gr = section('Grooming and styling'); const wrap = el('div');
   tips.forEach((t) => { const d = el('details'), s = el('summary'), l = el('span', '', t.title); l.append(el('small', '', t.area)); s.append(l, icon(CHEV_DOWN)); d.append(s, el('p', '', t.body)); wrap.append(d); });
   gr.append(wrap); b.append(gr);
+}
+
+// ================= try on =================
+const tryState = { style: null, color: 'own', length: 1, after: true, prep: null, key: '', out: null, job: 0 };
+const nextPaint = () => new Promise((res) => requestAnimationFrame(() => setTimeout(res, 0)));
+const suggested = () => [...new Set((state.R.plan?.styles || []).map(styleFor))];
+let hair = null, fadeRaf = 0;
+function drawTry(from) {
+  cancelAnimationFrame(fadeRaf); let t0 = 0;
+  const it = hero(), cv = $('tryCanvas'), to = tryState.after && tryState.out || it.canvas;
+  const frame = (now) => {
+    t0 ||= now; const { g, W, H } = fit(cv); if (!W) return;
+    const vw = view(it, focus(it, 'head'), W, H, .42, .5), p = from && !reduced ? clamp((now - t0) / 260) : 1;
+    if (p < 1) { photo(g, it, vw, W, H, 0, from); g.globalAlpha = p; }
+    photo(g, it, vw, W, H, 0, to); g.globalAlpha = 1;
+    if (p < 1) fadeRaf = requestAnimationFrame(frame);
+  };
+  fadeRaf = requestAnimationFrame(frame);
+}
+function setAfter(on) {
+  const from = tryState.after && tryState.out || hero().canvas; tryState.after = on;
+  document.querySelectorAll('[data-ba]').forEach((b) => b.setAttribute('aria-pressed', (b.dataset.ba === '1') === on)); drawTry(from);
+}
+document.querySelectorAll('[data-ba]').forEach((b) => b.onclick = () => setAfter(b.dataset.ba === '1'));
+const tryStatus = (t) => { $('tryStatus').textContent = t; };
+const look = (extra) => ({ style: tryState.style, color: tryState.color, texture: state.opts.texture, length: tryState.length, ...extra });
+
+async function openTry() {
+  const it = hero(), key = `${it.id}:${it.rec.hairline}:${!!it.manualHair}`;
+  if (!tryState.style) tryState.style = suggested()[0] || 'mod';
+  if (key === tryState.key) { renderTry(); drawTry(); return; }
+  const job = ++tryState.job;
+  tryState.prep = tryState.out = null; tryState.key = ''; $('looks').replaceChildren(); renderTry(); drawTry(); tryStatus('Finding your hair');
+  try {
+    hair ||= await import('./hair.js'); await nextPaint();
+    const prep = await hair.prepare(it); if (job !== tryState.job) return;
+    tryState.prep = prep; tryState.key = key;
+    renderTry(); await applyLook(); thumbs();
+  } catch (e) { console.error(e); if (job === tryState.job) tryStatus('The try-on couldn’t start on this device. Reload the page and try again.'); }
+}
+async function applyLook() {
+  if (!tryState.prep) return;
+  const job = ++tryState.job, from = tryState.after && tryState.out || hero().canvas;
+  tryStatus(tryState.out ? '' : 'Drawing your cut'); await nextPaint(); if (job !== tryState.job) return;
+  tryState.out = hair.render(tryState.prep, look()); tryStatus('');
+  if (tryState.after) drawTry(from); else setAfter(true);
+}
+let thumbJob = 0;
+async function thumbs() {             // each picture in the row is the real cut on the real photo, drawn one at a time
+  const job = ++thumbJob;
+  for (const b of $('looks').children) {
+    await new Promise((res) => setTimeout(res, 40)); if (job !== thumbJob || !tryState.prep) return;
+    if (state.tab !== 'try') { thumbJob++; tryState.stale = true; return; }
+    b.querySelector('canvas').replaceWith(hair.render(tryState.prep, look({ style: b.dataset.look, length: 1, thumb: 220 })));
+  }
+}
+function pickLook(k) {
+  tryState.style = k; renderTryHead(); applyLook();
+  for (const b of $('looks').children) { const on = b.dataset.look === k; b.setAttribute('aria-pressed', on); if (on) b.scrollIntoView({ behavior: reduced ? 'auto' : 'smooth', inline: 'center', block: 'nearest' }); }
+}
+function renderTryHead() { const st = STYLES[tryState.style]; $('tryName').textContent = st.name; $('tryNote').textContent = (suggested().includes(tryState.style) ? 'Suits your proportions. ' : '') + st.note; }
+function renderTry() {
+  renderTryHead(); const first = suggested(), order = [...first, ...Object.keys(STYLES).filter((k) => !first.includes(k))];
+  if (!$('looks').children.length) $('looks').replaceChildren(...order.map((k) => {
+    const b = button('look', undefined, () => pickLook(k)), cv = el('canvas'); cv.width = cv.height = 1; b.dataset.look = k; b.append(cv, el('span', '', STYLES[k].name)); if (first.includes(k)) b.append(el('small', '', 'Suits you')); return b;
+  }));
+  for (const b of $('looks').children) b.setAttribute('aria-pressed', b.dataset.look === tryState.style);
+  if (tryState.stale) { tryState.stale = false; thumbs(); }
+  const seg = (label, list, cur, pick) => { const o = el('div', 'opt'), s = el('div', 'seg'); s.setAttribute('role', 'group'); s.setAttribute('aria-label', label); list.forEach(([k, name]) => { const b = button('', name, () => { s.querySelectorAll('button').forEach((q) => q.setAttribute('aria-pressed', q === b)); pick(k); }); b.setAttribute('aria-pressed', k === cur); s.append(b); }); o.append(el('p', '', label), s); return o; };
+  const colors = el('div', 'opt'), row = el('div', 'swatches'), name = el('p', '', `Colour: ${COLORS[tryState.color][0]}`); row.setAttribute('role', 'group'); row.setAttribute('aria-label', 'Colour');
+  for (const [k, [label, rgb]] of Object.entries(COLORS)) {
+    const b = button('swatch', undefined, () => { tryState.color = k; name.textContent = `Colour: ${label}`; row.querySelectorAll('button').forEach((q) => q.setAttribute('aria-pressed', q === b)); applyLook(); thumbs(); });
+    const c = rgb || tryState.prep?.own || [92, 68, 52]; b.style.setProperty('--c', `rgb(${c.map((x) => Math.round(Math.min(255, x * 1.15))).join(',')})`); b.setAttribute('aria-label', label); b.setAttribute('aria-pressed', k === tryState.color); row.append(b);
+  }
+  colors.append(name, row);
+  $('tryOpts').replaceChildren(colors,
+    seg('Length', [[.8, 'Shorter'], [1, 'As designed'], [1.22, 'Longer']], tryState.length, (k) => { tryState.length = k; applyLook(); }),
+    seg('Hair texture', [['straight', 'Straight'], ['wavy', 'Wavy'], ['curly', 'Curly'], ['coily', 'Coily']], state.opts.texture, (k) => { state.opts.texture = k; renderPlan(); applyLook(); thumbs(); }),
+    button('btn', 'Save this picture', saveLook), button('btn', 'Hairline looks wrong? Adjust it', editHairline),
+    el('p', 'small', 'A preview of shape and length. Your own hair will move and sit a little differently.'));
+  $('tryTip').hidden = !tryState.prep?.long;
+}
+function saveLook() {
+  if (!tryState.out) return toast('The cut is still being drawn');
+  tryState.out.toBlob((blob) => { const a = el('a'); a.href = URL.createObjectURL(blob); a.download = `facet-${STYLES[tryState.style].name.toLowerCase().replaceAll(' ', '-')}.jpg`; a.click(); setTimeout(() => URL.revokeObjectURL(a.href), 2000); }, 'image/jpeg', .93);
 }
 
 // ================= sheet =================
@@ -354,7 +455,7 @@ function closeSheet() {
   const s = $('sheet'); s.style.transform = ''; s.classList.remove('on', 'drag'); s.inert = true; $('scrim').classList.remove('on');
   document.querySelectorAll('.screen').forEach((x) => x.inert = false); sheet.last?.focus?.({ preventScroll: true });
 }
-$('scrim').onclick = closeSheet;
+$('scrim').onclick = $('sheetX').onclick = closeSheet;
 addEventListener('keydown', (e) => { if (e.key === 'Escape') closeSheet(); });
 { // drag to dismiss, 1:1 with the finger; a flick counts even over a short distance
   const s = $('sheet'), g = $('grab'); let y0 = null, hist = [];
@@ -373,7 +474,7 @@ function openMenu() {
     const strip = el('div', 'photos');
     state.items.forEach((it, i) => {
       const ok = it.rec.status === 'ok', d = el('div', 'ph' + (ok ? '' : ' bad') + (it.id === state.heroId ? ' cur' : ''));
-      const pick = button(it.id === state.heroId ? 'sel' : '', undefined, () => { if (!ok) return toast('Head turned too far to measure'); state.heroId = it.id; drawPhoto(); openMenu(); });
+      const pick = button(it.id === state.heroId ? 'sel' : '', undefined, () => { if (!ok) return toast('Head turned too far to measure'); state.heroId = it.id; state.tab === 'try' ? openTry() : drawPhoto(); openMenu(); });
       pick.setAttribute('aria-label', `Show photo ${i + 1}`);
       const cv = el('canvas'); pick.append(cv); d.append(pick);
       if (state.items.length > 1) d.append(button('rm', ok ? 'Remove' : 'Turned away', () => {
@@ -408,7 +509,7 @@ function editHairline() {
     cv.onkeydown = (e) => { const d = { ArrowUp: -2, ArrowDown: 2 }[e.key]; if (d) { e.preventDefault(); move(d); } };
     b.append(el('p', '', 'Drag the line to where your forehead meets your hair.'), cv, button('btn primary', 'Save', () => {
       for (const x of state.items) if (x.rec.status === 'ok') { x.manualHair = at(ax(x.rec.P)); remeasure(x); }
-      compute(); renderResults(); closeSheet(); toast('Hairline updated');
+      compute(); renderResults(); closeSheet(); if (state.tab === 'try') openTry(); toast('Hairline updated');
     }));
     requestAnimationFrame(draw);
   });
@@ -419,7 +520,8 @@ function download() {
   const a = el('a'); a.href = URL.createObjectURL(new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' })); a.download = 'facet.json'; a.click(); setTimeout(() => URL.revokeObjectURL(a.href), 1000);
 }
 
-addEventListener('resize', () => { if (state.screen === 'camera') layoutGuide(); if (state.screen === 'results') drawPhoto(); });
+addEventListener('resize', () => { if (state.screen === 'camera') layoutGuide(); if (state.screen === 'results') state.tab === 'try' ? drawTry() : drawPhoto(); });
+place();
 history.replaceState({ screen: 'welcome' }, ''); go('welcome', 'none');
 const ready = load().catch(() => {});                    // download in the background while they read the first screens
 // Save for offline once the face model is in, so its files come from the browser's cache instead of downloading twice.

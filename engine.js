@@ -1,5 +1,5 @@
 // Face tracking: loads the bundled MediaPipe model with real download progress, then detects locally.
-import { FaceLandmarker, FilesetResolver } from './vendor/mediapipe/vision_bundle.mjs';
+import { FaceLandmarker, FilesetResolver, ImageSegmenter } from './vendor/mediapipe/vision_bundle.mjs';
 import { analyseFace } from './analysis.js';
 
 const BASE = new URL('./vendor/mediapipe/', import.meta.url).href;
@@ -48,6 +48,26 @@ export function toCanvas(src, w, h, max = MAX_DIM, out = document.createElement(
   const s = Math.min(1, max / Math.max(w, h));
   out.width = Math.round(w * s); out.height = Math.round(h * s);
   out.getContext('2d', { willReadFrequently: true }).drawImage(src, 0, 0, out.width, out.height);
+  return out;
+}
+
+// Hair finder for the try-on. Loaded the first time it is needed.
+let segmenter = null, segLoading = null;
+export function loadHair() {
+  return segLoading ||= (async () => {
+    const files = await FilesetResolver.forVisionTasks(BASE + 'wasm');
+    segmenter = await ImageSegmenter.createFromOptions(files, {
+      baseOptions: { modelAssetBuffer: await pull(BASE + 'hair_segmenter.tflite', () => {}), delegate: 'CPU' },
+      runningMode: 'IMAGE', outputConfidenceMasks: true, outputCategoryMask: false,
+    });
+  })().catch((e) => { segLoading = null; throw e; });
+}
+// canvas -> { w, h, data: 0..1 chance that each pixel is hair }
+export async function hairMask(canvas) {
+  await loadHair();
+  const res = segmenter.segment(canvas), m = res.confidenceMasks[res.confidenceMasks.length - 1];
+  const out = { w: m.width, h: m.height, data: Float32Array.from(m.getAsFloat32Array()) };
+  res.close();
   return out;
 }
 

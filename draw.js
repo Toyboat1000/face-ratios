@@ -67,6 +67,7 @@ export function focus(it, key) {
     case 'eyes': return { c: c(33, 263), span: dist(P[33], P[263]) * 1.42 };
     case 'width': return { c: c(234, 454, 172, 397), span: cheek * 1.3 };
     case 'nose': return { c: c(2, 13), span: cheek * .88 };
+    case 'head': return { c: c(10, 10, 168), span: cheek * 2 };
     case 'thirds': return { c: c(10, 152, 168), span: cheek * 1.5 };
     default: return { c: c(10, 152, 168), span: cheek * 1.62 };
   }
@@ -87,9 +88,9 @@ export const mixView = (a, b, t) => {
 };
 export const project = (v, W, H) => (p) => [(p[0] - v.cx) * v.k + W / 2, (p[1] - v.cy) * v.k + H * v.ay];
 
-export function photo(g, it, v, W, H, dim = 0) {
+export function photo(g, it, v, W, H, dim = 0, img = it.canvas) {
   const o = project(v, W, H)([0, 0]);
-  g.drawImage(it.canvas, o[0], o[1], it.canvas.width * v.k, it.canvas.height * v.k);
+  g.drawImage(img, o[0], o[1], it.canvas.width * v.k, it.canvas.height * v.k);
   if (dim) { g.fillStyle = `rgba(9,9,10,${dim})`; g.fillRect(0, 0, W, H); }
 }
 
